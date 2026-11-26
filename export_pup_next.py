@@ -9,6 +9,9 @@
                                   或 '52002'（Destination Post Station Scan）
     「下一个节点」= 按操作时间排序后紧邻的下一条事件
 
+    时间口径：排序与展示都用事件真实时刻（oprTimestamp / oprTimeWithZone，二者等价），
+    统一渲染成北京时间 UTC+8。oprTime 是脏字段（偏早 6~16 小时），只作兜底。
+
 用法：
     python export_pup_next.py                 # 用最新一轮快照 data/_ev_run.json
     python export_pup_next.py --out x.xlsx    # 指定输出
@@ -20,6 +23,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+from datetime import datetime
 from pathlib import Path
 
 import scraper as sc
@@ -34,12 +38,45 @@ COLS = ["物流单号", "下个节点供应商", "供应商节点", "供应商�
 
 
 def _ts(e: dict) -> int:
-    """事件的排序/展示时间：优先 oprTime（操作时间），退化到 createTime。"""
+    """事件真实时刻（epoch 毫秒），同时用于排序和展示。
+
+    字段可信度（2026-11-26 用 3956 单全量事件核对）：
+      oprTimestamp      字符串毫秒，与 oprTimeWithZone 完全一致（0/1 秒差），**首选**
+      oprTimeWithZone   带 +04:00 的字符串，转 UTC 后与上面等价，次选
+      oprTime           数字毫秒但**是脏数据**：同一事件实测偏早 6/7/12/13/14/16 小时不等
+                        （-13h 最常见，16436 条），只作兜底，绝不能当主口径
+    """
+    v = e.get("oprTimestamp")
+    if v not in (None, ""):
+        try:
+            n = int(float(str(v)))
+            if n > 0:
+                return n
+        except (TypeError, ValueError):
+            pass
+    w = e.get("oprTimeWithZone")
+    if w:
+        try:
+            return int(datetime.fromisoformat(str(w)).timestamp() * 1000)
+        except (TypeError, ValueError):
+            pass
     for k in ("oprTime", "createTime"):
-        v = e.get(k)
-        if isinstance(v, (int, float)) and v:
-            return int(v)
+        try:
+            n = int(float(str(e.get(k))))
+            if n > 0:
+                return n
+        except (TypeError, ValueError):
+            continue
     return 0
+
+
+def _sort_key(e: dict) -> tuple[int, int]:
+    """同一毫秒内的事件用 oprTimestamp 精确毫秒兜底，避免顺序漂移。"""
+    t = _ts(e)
+    try:
+        return (t, int(float(str(e.get("oprTimestamp") or 0))))
+    except (TypeError, ValueError):
+        return (t, 0)
 
 
 def _desc(e: dict) -> str:
@@ -55,8 +92,8 @@ def collect(pairs: list[dict]) -> list[dict]:
         evs = item.get("evs") or []
         if not tn or not evs:
             continue
-        # 同一秒内的事件用 oprTimestamp 兜底，避免顺序漂移
-        ordered = sorted(evs, key=lambda e: (_ts(e), int(str(e.get("oprTimestamp") or 0) or 0)))
+        # 按真实时刻排序，同一毫秒用 oprTimestamp 兜底
+        ordered = sorted(evs, key=_sort_key)
         for i, cur in enumerate(ordered):
             if (str(cur.get("vendorCode") or "").upper() != PUDO_VENDOR
                     or str(cur.get("vendorEventCode") or "").upper() != PUDO_NODE):
