@@ -17,7 +17,6 @@ ord AS (
     SELECT tn,
            MIN(IF(vc = 'PU' AND vn = 'ARR', ms, NULL))         AS arr_ms,
            MAX(IF(vc = 'PU' AND vn = 'ARR', roff, NULL))       AS arr_off,
-           MAX(IF(vc = 'PU' AND vn = 'ARR', st, NULL))         AS arr_st,
            MAX(IF(vc = 'PU' AND vn = 'ARR', zip, NULL))        AS arr_zip,
            MAX(IF(vc = 'PU' AND vn = 'ARR', 1, 0))             AS has_arr,
            MAX(IF(vc = 'PU' AND vn = 'PUP', 1, 0))             AS has_pup,
@@ -49,15 +48,16 @@ hit AS (
 enr AS (
     SELECT h.*,
            IF(h.src = 'PUDO→LMS', COALESCE(o.arr_off, h.roff), h.roff) AS eff_off,
-           COALESCE(h.st,  o.arr_st)   AS eff_st,
+           h.st                        AS eff_st,
            COALESCE(h.zip, o.arr_zip)  AS eff_zip
     FROM hit h
     JOIN ord o ON o.tn = h.tn
 ),
 pre AS (
     SELECT e.*,
-           CAST(LEFT(LPAD(LEFT(REGEXP_REPLACE(COALESCE(eff_zip, ''), '[^0-9]', ''), 5), 5), '0', 5), 3)
-               AS UNSIGNED AS zip3
+           CAST(
+               LEFT(LPAD(LEFT(REGEXP_REPLACE(COALESCE(eff_zip, ''), '[^0-9]', ''), 5), 5, '0'), 3)
+           AS UNSIGNED) AS zip3
     FROM enr e
 ),
 z AS (

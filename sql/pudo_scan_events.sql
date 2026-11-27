@@ -74,7 +74,6 @@ ord AS (
         tracking_number,
         MIN(IF(vc = 'PU' AND vn = 'ARR', ms, NULL))       AS arr_ms,
         MAX(IF(vc = 'PU' AND vn = 'ARR', raw_off, NULL))  AS arr_off,
-        MAX(IF(vc = 'PU' AND vn = 'ARR', st, NULL))       AS arr_st,
         MAX(IF(vc = 'PU' AND vn = 'ARR', zip, NULL))      AS arr_zip,
         MAX(IF(vc = 'PU' AND vn = 'ARR', 1, 0))           AS has_arr,
         MAX(IF(vc = 'PU' AND vn = 'PUP', 1, 0))           AS has_pup,
@@ -132,7 +131,7 @@ enr AS (
         h.*,
         CASE WHEN h.src = 'PUDO→LMS' THEN COALESCE(o.arr_off, h.raw_off)
              ELSE h.raw_off END          AS eff_off,
-        COALESCE(h.st,  o.arr_st)        AS eff_st,
+        h.st                             AS eff_st,
         COALESCE(h.zip, o.arr_zip)       AS eff_zip
     FROM hit h
     JOIN ord o ON o.tracking_number = h.tracking_number
@@ -140,13 +139,14 @@ enr AS (
 pre AS (
     SELECT
         e.*,
-        CAST(LEFT(LPAD(LEFT(REGEXP_REPLACE(COALESCE(e.eff_zip, ''), '[^0-9]', ''), 5), 5), '0', 5), 3)
-            AS UNSIGNED AS p
+        CAST(
+            LEFT(LPAD(LEFT(REGEXP_REPLACE(COALESCE(e.eff_zip, ''), '[^0-9]', ''), 5), 5, '0'), 3)
+        AS UNSIGNED) AS p
     FROM enr e
 ),
 tz AS (
     SELECT
-        p.*,
+        q.*,
         CASE
             -- 州已知（本批 295/298 行为空，主要靠下面的 zip 前缀）
             WHEN eff_st IN ('NY','NJ','CT','MA','RI','NH','ME','VT','PA','DE',
@@ -184,7 +184,7 @@ tz AS (
             WHEN p = 5                          THEN 'America/New_York'      -- NY 005xx
             ELSE NULL
         END AS tzid
-    FROM pre p
+    FROM pre q
 ),
 -- ---------------------------------------------------------------------------
 -- 【5】时间换算：ms → UTC → 当地
