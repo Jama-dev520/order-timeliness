@@ -113,6 +113,27 @@ def _abnormal(evs: list[dict]) -> str:
     return "、".join(dict.fromkeys(tags)) or "无"
 
 
+def _test_mask(pairs: list[dict]) -> list[bool]:
+    """测试单判定：scraper 正式口径 ∪ 收件人名含 test 子串。
+
+    `sc.test_flags` 按整词匹配（TEST/TESTER/DUMMY…）并支持同地址推定，但切词只按
+    空白和少量标点，会漏掉三类真实存在的写法：
+        `RICH BLANCK (PUDO TEST)`   括号把 token 粘成 `TEST)`
+        `LAURA POMEROY (PUDO TEST2)` 同上
+        `OC TestTo`                  TestTo 不是 TEST+数字
+    所以补一条「姓名含 test 子串」（忽略大小写）。全库 268 个含 test 的收件人里
+    253 个已被正式口径命中，剩 15 个全是上面这类测试账号，无真实姓名（如 Testa）误杀。
+    """
+    rows = [(str((it.get("rec") or {}).get("_region") or "us"),
+             (it.get("rec") or {}).get("consigneeFullName") or "",
+             (it.get("rec") or {}).get("consigneeAddr1")
+             or (it.get("rec") or {}).get("consigneeAddr") or "")
+            for it in pairs]
+    flags = sc.test_flags(rows)
+    return [bool(f) or "test" in str((it.get("rec") or {}).get("consigneeFullName") or "").lower()
+            for it, f in zip(pairs, flags)]
+
+
 def collect_spx(pairs: list[dict]) -> tuple[list[dict], dict]:
     """表一：PUDO 备货完成（ARR + PUP）后进入 SPX 网络。"""
     rows, drop = [], {"无ARR": 0, "无PUP": 0, "异常001/002": 0, "无SPX证据": 0}
@@ -277,14 +298,33 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--cache", default=str(sc.EV_RUN))
     ap.add_argument("--csv", action="store_true", help="只出 CSV")
+    ap.add_argument("--keep-test", action="store_true",
+                    help="保留测试单（默认剔除收件人含 test 的单）")
     a = ap.parse_args()
 
     p = Path(a.cache)
     if not p.exists():
         print(f"找不到事件快照 {p}\n先跑一轮 python refresh_all.py，或指定 --cache")
         return 2
-    pairs = json.loads(p.read_text(encoding="utf-8"))
-    print(f"快照 {p.name}：{len(pairs)} 单")
+    pairs_all = json.loads(p.read_text(encoding="utf-8"))
+    print(f"快照 {p.name}：{len(pairs_all)} 单")
+
+    # 测试单：默认剔除。先在全量上标记，再过滤，保证同地址推定有完整上下文
+    mask = _test_mask(pairs_all)
+    test_tn = {str((it.get("rec") or {}).get("trackingNumber") or "")
+               for it, t in zip(pairs_all, mask) if t}
+    if a.keep_test:
+        pairs = pairs_all
+        print(f"保留测试单 {len(test_tn)} 单（--keep-test）")
+    else:
+        pairs = [it for it, t in zip(pairs_all, mask) if not t]
+        gone_spx, _ = collect_spx(pairs_all)
+        gone_lms = collect_lms(pairs_all)
+        gone = [r for r in gone_spx + gone_lms if r["物流单号"] in test_tn]
+        print(f"剔除测试单 {len(test_tn)} 单（收件人含 test / scraper 判定）"
+              f"，其中命中本表 {len(gone)} 行：")
+        for r in gone:
+            print(f"  {r['物流单号']}  {r['数据表']}  {r['PUDO 点位']}")
 
     spx, drop = collect_spx(pairs)
     lms = collect_lms(pairs)
