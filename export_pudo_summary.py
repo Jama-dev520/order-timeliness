@@ -189,6 +189,8 @@ def collect_spx(pairs: list[dict]) -> tuple[list[dict], dict]:
             "首程模式": mode,
             "异常事件": _abnormal(ordered),
             "_en_desc": _desc_en(first),
+            "_ev": first,          # 命中事件本体，供 scan 表取时区/时刻
+            "_pudo_zip": zipc,
         })
     rows.sort(key=lambda r: (r["供应商节点操作时间"], r["物流单号"]), reverse=True)
     return rows, drop
@@ -228,6 +230,8 @@ def collect_lms(pairs: list[dict]) -> list[dict]:
             "首程模式": "PUDO 到点后被 LMS 收走",
             "异常事件": _abnormal(ordered),
             "_en_desc": _desc_en(pick),
+            "_ev": pick,           # 命中事件本体，供 scan 表取时区/时刻
+            "_pudo_zip": zipc,
         })
     rows.sort(key=lambda r: (r["供应商节点操作时间"], r["物流单号"]), reverse=True)
     return rows
