@@ -1,17 +1,50 @@
+-- ============================================================================
+--  PUDO 扫描事件导出（MySQL 8.0+）  源表：t_trace_tracking_event_jv
+--  输出 298 行 / 297 单，6 列：
+--    Tracking Number / Event Type / Event Description / ScanDate
+--    TimeZoneOffset / timezoneID
+--
+--  用到的列（已按 SHOW COLUMNS 对齐）：
+--    tracking_number, project_code, vendor_code, vendor_event_code,
+--    opr_timestamp(毫秒), opr_time(当地时间), opr_timezone(偏移 -4/-5/-8),
+--    opr_state, opr_city, opr_zip_code(可能丢前导 0), special_opr_desc(JSON 片段)
+--
+--  判定口径：
+--    表一 PUP→SPX  前置 PU/ARR（vendor=PUDO）+ PU/PUP，排除 PU/001 丢件、PU/002 取回
+--                  证据 首个 SPX 节点 ∈ {57102, 57113, 52002}
+--    表二 ARR→LMS  首个 PU/ARR 之后的第一条 LM/shipment.picked_up（不要求紧邻）
+--
+--  时间口径：毫秒时间戳 → UTC → 扫描地墙钟时间。
+--            表里 opr_time 本身已是当地时间，但它与 opr_timestamp/opr_timezone 偶有
+--            秒级偏差，为保证与已交付的 xlsx 一致，仍由时间戳换算
+--  时区口径：opr_state → opr_zip_code 前 3 位 → special_opr_desc 的 IANA 名兜底。
+--            JSON 可能被截断到 500 字符，故用字符串切分而非 JSON_EXTRACT；
+--            且同一点位 REG 会写 America/Toronto（实际在 Brooklyn），只作兜底不作首选
+-- ============================================================================
+
 WITH ev AS (
-    SELECT tracking_number                                 AS tn,
-           UPPER(TRIM(vendor_code))                        AS vc,
-           TRIM(vendor_event_code)                         AS vn,
-           CAST(opr_timestamp AS UNSIGNED)                 AS ms,
-           NULLIF(TRIM(opr_state), '')                      AS st,
-           NULLIF(TRIM(zip_code), '')                       AS zip,
-           CAST(NULLIF(TRIM(opr_time_zone), '') AS SIGNED)  AS roff
+    SELECT tracking_number                                                  AS tn,
+           UPPER(TRIM(vendor_code))                                         AS vc,
+           TRIM(vendor_event_code)                                          AS vn,
+           CAST(REPLACE(CAST(opr_timestamp AS CHAR), ',', '') AS UNSIGNED)  AS ms,
+           NULLIF(TRIM(opr_state), '')                                      AS st,
+           NULLIF(CAST(opr_zip_code AS CHAR), '')                           AS zip,
+           CAST(NULLIF(TRIM(opr_timezone), '') AS SIGNED)                   AS roff,
+           CASE
+               WHEN LOCATE('"trackingTimeZoneId":"', special_opr_desc) > 0
+                   THEN SUBSTRING_INDEX(
+                            SUBSTRING_INDEX(special_opr_desc, '"trackingTimeZoneId":"', -1), '"', 1)
+               WHEN LOCATE('"timezone":"', special_opr_desc) > 0
+                   THEN SUBSTRING_INDEX(
+                            SUBSTRING_INDEX(special_opr_desc, '"timezone":"', -1), '"', 1)
+           END                                                              AS jtz
     FROM t_trace_tracking_event_jv
     WHERE tracking_number IS NOT NULL
       AND tracking_number NOT IN (
             'USPDPPS2000060236N', 'USPDPPS4000059283N', 'USPDPPS3000058577N',
             'USPDPPS5000057516N', 'USPDPPS9000057505N', 'USPDPPS6000057454N',
             'UDPDPPS9000002012N', 'UDPDPPS8000002099N')
+      -- AND project_code = 'eBay-W'
 ),
 ord AS (
     SELECT tn,
@@ -26,7 +59,7 @@ ord AS (
 ),
 hit AS (
     SELECT * FROM (
-        SELECT e.tn, e.vn, e.ms, e.st, e.zip, e.roff, 'PUP→SPX' AS src,
+        SELECT e.tn, e.vn, e.ms, e.st, e.zip, e.roff, e.jtz, 'PUP→SPX' AS src,
                ROW_NUMBER() OVER (PARTITION BY e.tn ORDER BY e.ms) AS rn
         FROM ev e
         JOIN ord o ON o.tn = e.tn
@@ -37,7 +70,7 @@ hit AS (
     UNION ALL
 
     SELECT * FROM (
-        SELECT e.tn, e.vn, e.ms, e.st, e.zip, e.roff, 'PUDO→LMS' AS src,
+        SELECT e.tn, e.vn, e.ms, e.st, e.zip, e.roff, e.jtz, 'PUDO→LMS' AS src,
                ROW_NUMBER() OVER (PARTITION BY e.tn ORDER BY e.ms) AS rn
         FROM ev e
         JOIN ord o ON o.tn = e.tn
@@ -49,7 +82,8 @@ enr AS (
     SELECT h.*,
            IF(h.src = 'PUDO→LMS', COALESCE(o.arr_off, h.roff), h.roff) AS eff_off,
            h.st                        AS eff_st,
-           COALESCE(h.zip, o.arr_zip)  AS eff_zip
+           COALESCE(h.zip, o.arr_zip)  AS eff_zip,
+           h.jtz                       AS eff_jtz
     FROM hit h
     JOIN ord o ON o.tn = h.tn
 ),
@@ -62,36 +96,39 @@ pre AS (
 ),
 z AS (
     SELECT p.*,
-        CASE
-            WHEN eff_st IN ('NY','NJ','CT','MA','RI','NH','ME','VT','PA','DE','MD','DC','VA','WV','NC','SC','GA','FL','OH','KY','IN','MI') THEN 'America/New_York'
-            WHEN eff_st IN ('IL','WI','MN','IA','MO','KS','NE','ND','SD','TX','OK','AR','LA','MS','AL','TN') THEN 'America/Chicago'
-            WHEN eff_st IN ('CO','WY','MT','NM','UT','ID') THEN 'America/Denver'
-            WHEN eff_st = 'AZ' THEN 'America/Phoenix'
-            WHEN eff_st IN ('CA','NV','WA','OR') THEN 'America/Los_Angeles'
-            WHEN eff_st = 'AK' THEN 'America/Anchorage'
-            WHEN eff_st = 'HI' THEN 'Pacific/Honolulu'
-            WHEN eff_st = 'PR' THEN 'America/Puerto_Rico'
-            WHEN zip3 IN (6, 7, 8, 9)      THEN 'America/Puerto_Rico'
-            WHEN zip3 IN (398, 399)        THEN 'America/New_York'
-            WHEN zip3 IN (798, 799, 885)   THEN 'America/Denver'
-            WHEN zip3 BETWEEN 850 AND 865  THEN 'America/Phoenix'
-            WHEN zip3 BETWEEN 967 AND 968  THEN 'Pacific/Honolulu'
-            WHEN zip3 = 969                THEN 'Pacific/Guam'
-            WHEN zip3 BETWEEN 995 AND 999  THEN 'America/Anchorage'
-            WHEN zip3 BETWEEN 970 AND 994  THEN 'America/Los_Angeles'
-            WHEN zip3 BETWEEN 889 AND 961  THEN 'America/Los_Angeles'
-            WHEN zip3 BETWEEN 800 AND 884  THEN 'America/Denver'
-            WHEN zip3 BETWEEN 590 AND 599  THEN 'America/Denver'
-            WHEN zip3 BETWEEN 500 AND 588  THEN 'America/Chicago'
-            WHEN zip3 BETWEEN 350 AND 397  THEN 'America/Chicago'
-            WHEN zip3 BETWEEN 700 AND 797  THEN 'America/Chicago'
-            WHEN zip3 BETWEEN 600 AND 693  THEN 'America/Chicago'
-            WHEN zip3 BETWEEN 400 AND 499  THEN 'America/New_York'
-            WHEN zip3 BETWEEN 200 AND 349  THEN 'America/New_York'
-            WHEN zip3 BETWEEN 10  AND 199  THEN 'America/New_York'
-            WHEN zip3 = 5                  THEN 'America/New_York'
-            ELSE NULL
-        END AS tzid
+        COALESCE(
+            CASE
+                WHEN eff_st IN ('NY','NJ','CT','MA','RI','NH','ME','VT','PA','DE','MD','DC','VA','WV','NC','SC','GA','FL','OH','KY','IN','MI') THEN 'America/New_York'
+                WHEN eff_st IN ('IL','WI','MN','IA','MO','KS','NE','ND','SD','TX','OK','AR','LA','MS','AL','TN') THEN 'America/Chicago'
+                WHEN eff_st IN ('CO','WY','MT','NM','UT','ID') THEN 'America/Denver'
+                WHEN eff_st = 'AZ' THEN 'America/Phoenix'
+                WHEN eff_st IN ('CA','NV','WA','OR') THEN 'America/Los_Angeles'
+                WHEN eff_st = 'AK' THEN 'America/Anchorage'
+                WHEN eff_st = 'HI' THEN 'Pacific/Honolulu'
+                WHEN eff_st = 'PR' THEN 'America/Puerto_Rico'
+                WHEN zip3 IN (6, 7, 8, 9)      THEN 'America/Puerto_Rico'
+                WHEN zip3 IN (398, 399)        THEN 'America/New_York'
+                WHEN zip3 IN (798, 799, 885)   THEN 'America/Denver'
+                WHEN zip3 BETWEEN 850 AND 865  THEN 'America/Phoenix'
+                WHEN zip3 BETWEEN 967 AND 968  THEN 'Pacific/Honolulu'
+                WHEN zip3 = 969                THEN 'Pacific/Guam'
+                WHEN zip3 BETWEEN 995 AND 999  THEN 'America/Anchorage'
+                WHEN zip3 BETWEEN 970 AND 994  THEN 'America/Los_Angeles'
+                WHEN zip3 BETWEEN 889 AND 961  THEN 'America/Los_Angeles'
+                WHEN zip3 BETWEEN 800 AND 884  THEN 'America/Denver'
+                WHEN zip3 BETWEEN 590 AND 599  THEN 'America/Denver'
+                WHEN zip3 BETWEEN 500 AND 588  THEN 'America/Chicago'
+                WHEN zip3 BETWEEN 350 AND 397  THEN 'America/Chicago'
+                WHEN zip3 BETWEEN 700 AND 797  THEN 'America/Chicago'
+                WHEN zip3 BETWEEN 600 AND 693  THEN 'America/Chicago'
+                WHEN zip3 BETWEEN 400 AND 499  THEN 'America/New_York'
+                WHEN zip3 BETWEEN 200 AND 349  THEN 'America/New_York'
+                WHEN zip3 BETWEEN 10  AND 199  THEN 'America/New_York'
+                WHEN zip3 = 5                  THEN 'America/New_York'
+                ELSE NULL
+            END,
+            NULLIF(eff_jtz, '')
+        ) AS tzid
     FROM pre p
 ),
 u AS (
