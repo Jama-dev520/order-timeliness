@@ -3,9 +3,10 @@
 """PUDO 两条业务线 → 扫描事件字段表（6 列）。
 
 沿用 export_pudo_summary 的行集合（表一 PUP→SPX 293 单 + 表二 PUDO→LMS 5 单），
-只把输出字段换成扫描事件口径：
+只把输出字段换成扫描事件口径（6 列，值全英文，表头默认也英文）：
 
-    物流单号 / 事件类型 / 事件描述 / ScanDate / TimeZoneOffset / timezoneID
+    Tracking Number / Event Type / Event Description / ScanDate / TimeZoneOffset / timezoneID
+    （--lang zh 出中文表头版：物流单号 / 事件类型 / 事件描述 / …）
 
 事件类型与描述按操作方固定映射：
     LMS  → Sweeper / Picked up by driver at origin
@@ -41,7 +42,18 @@ import export_pudo_summary as es
 sc = ep.sc
 DATA_DIR = Path(__file__).resolve().parent / "data"
 
-COLS = ["物流单号", "事件类型", "事件描述", "ScanDate", "TimeZoneOffset", "timezoneID"]
+COLS_ZH = ["物流单号", "事件类型", "事件描述", "ScanDate", "TimeZoneOffset", "timezoneID"]
+COLS_EN = ["Tracking Number", "Event Type", "Event Description",
+           "ScanDate", "TimeZoneOffset", "timezoneID"]
+# 行内统一用中文键，写表时按语言取表头 + 映射
+KEYMAP = {
+    "Tracking Number": "物流单号",
+    "Event Type": "事件类型",
+    "Event Description": "事件描述",
+    "ScanDate": "ScanDate",
+    "TimeZoneOffset": "TimeZoneOffset",
+    "timezoneID": "timezoneID",
+}
 
 # 操作方 → (事件类型, 事件描述)
 KIND = {
@@ -186,7 +198,7 @@ def build(pairs: list[dict]) -> list[dict]:
     return out
 
 
-def write_xlsx(rows: list[dict], path: Path) -> bool:
+def write_xlsx(rows: list[dict], path: Path, cols: list[str], sheet: str) -> bool:
     try:
         from openpyxl import Workbook
         from openpyxl.styles import Alignment, Font, PatternFill
@@ -194,10 +206,10 @@ def write_xlsx(rows: list[dict], path: Path) -> bool:
         return False
     wb = Workbook()
     ws = wb.active
-    ws.title = "扫描事件"
-    ws.append(COLS)
+    ws.title = sheet
+    ws.append(cols)
     for r in rows:
-        ws.append([r.get(c, "") for c in COLS])
+        ws.append([r.get(KEYMAP.get(c, c), "") for c in cols])
     head = PatternFill("solid", fgColor="FFF3E0")
     for c in ws[1]:
         c.font = Font(bold=True)
@@ -212,12 +224,13 @@ def write_xlsx(rows: list[dict], path: Path) -> bool:
     return True
 
 
-def write_csv(rows: list[dict], path: Path) -> None:
+def write_csv(rows: list[dict], path: Path, cols: list[str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8-sig", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=COLS, extrasaction="ignore")
-        w.writeheader()
-        w.writerows(rows)
+        w = csv.writer(f)
+        w.writerow(cols)
+        for r in rows:
+            w.writerow([r.get(KEYMAP.get(c, c), "") for c in cols])
 
 
 def main() -> int:
@@ -225,6 +238,8 @@ def main() -> int:
     ap.add_argument("--cache", default=str(sc.EV_RUN))
     ap.add_argument("--csv", action="store_true", help="只出 CSV")
     ap.add_argument("--keep-test", action="store_true", help="保留测试单")
+    ap.add_argument("--lang", choices=["en", "zh"], default="en",
+                    help="表头语言：en=英文（默认，值本来就是英文）、zh=中文")
     a = ap.parse_args()
 
     p = Path(a.cache)
@@ -248,16 +263,19 @@ def main() -> int:
     if bad:
         print(f"  ⚠ 缺时区 {len(bad)} 行：", [(r["物流单号"], r["_node"], r["_tz_raw"]) for r in bad[:5]])
 
-    base = DATA_DIR / "PUDO扫描事件"
+    cols = COLS_EN if a.lang == "en" else COLS_ZH
+    sheet = "Scan Events" if a.lang == "en" else "扫描事件"
+    # 中文表头另存一份，避免覆盖英文正式版
+    base = DATA_DIR / ("PUDO扫描事件" if a.lang == "en" else "PUDO扫描事件_中文表头")
     if not a.csv:
-        if write_xlsx(rows, base.with_suffix(".xlsx")):
-            print(f"已写出 {base.with_suffix('.xlsx')}")
+        if write_xlsx(rows, base.with_suffix(".xlsx"), cols, sheet):
+            print(f"已写出 {base.with_suffix('.xlsx')}（表头 {'EN' if a.lang == 'en' else '中文'}）")
         else:
-            write_csv(rows, base.with_suffix(".csv"))
+            write_csv(rows, base.with_suffix(".csv"), cols)
             print("（没装 openpyxl，改出 CSV）")
     if a.csv:
-        write_csv(rows, base.with_suffix(".csv"))
-        print(f"已写出 {base.with_suffix('.csv')}")
+        write_csv(rows, base.with_suffix(".csv"), cols)
+        print(f"已写出 {base.with_suffix('.csv')}（表头 {'EN' if a.lang == 'en' else '中文'}）")
     return 0
 
 
