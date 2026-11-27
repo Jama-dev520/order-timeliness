@@ -49,16 +49,16 @@ EVID_NODES = PICK_NODES + (STATION_NODE,)
 ABNORMAL = {"001": "丢件", "002": "寄件人取回"}
 
 T_SPX = "PUP→SPX"
-T_LMS = "ARR→LMS"
+T_LMS = "PUDO→LMS经手"
 
-COLS_ZH = ["物流单号", "数据表", "下个节点供应商", "供应商节点", "供应商事件描述",
-           "供应商节点操作时间", "证据类型", "首程模式", "异常事件"]
-COLS_EN = ["Tracking Number", "Dataset", "Next Node Vendor", "Vendor Node",
-           "Vendor Event Description", "Node Operation Time (UTC+8)",
+COLS_ZH = ["物流单号", "数据表", "PUDO 点位", "PUDO 邮编", "下个节点供应商", "供应商节点",
+           "供应商事件描述", "供应商节点操作时间", "证据类型", "首程模式", "异常事件"]
+COLS_EN = ["Tracking Number", "Dataset", "PUDO Location", "PUDO ZIP", "Next Node Vendor",
+           "Vendor Node", "Vendor Event Description", "Node Operation Time (UTC+8)",
            "Evidence Type", "First-Mile Mode", "Exception Flag"]
 
 EN = {
-    "dataset": {T_SPX: "PUDO PUP → SPX", T_LMS: "PUDO ARR → LMS Pickup"},
+    "dataset": {T_SPX: "PUDO PUP → SPX", T_LMS: "PUDO Location → LMS Pickup"},
     "head_node": {"57102": "57102 Pickup", "57113": "57113 Pickup",
                   "52002": "52002 Station Scan (inferred)",
                   N_PICKUP_LMS: "LMS Pickup"},
@@ -79,6 +79,21 @@ def _desc_en(e: dict) -> str:
 def _fmt(e: dict) -> str:
     dt = sc.parse_time(ep._ts(e))
     return dt.strftime("%Y-%m-%d %H:%M:%S") if dt else ""
+
+
+def _pudo_loc(evs: list[dict]) -> tuple[str, str]:
+    """PUDO 点位地址与邮编，取该单第一条 PU/ARR 的 oprDistrict / zipCode。
+
+    727 单有 ARR 的单 100% 带地址，共 51 个点位；缺失时退回任意 PU 事件的地址。
+    """
+    arr = [e for e in evs
+           if str(e.get("vendorCode") or "").upper() == PUDO
+           and str(e.get("vendorEventCode") or "").strip() == N_ARR]
+    for e in arr + [e for e in evs if str(e.get("vendorCode") or "").upper() == PUDO]:
+        addr = str(e.get("oprDistrict") or "").strip()
+        if addr:
+            return addr, str(e.get("zipCode") or "").strip()
+    return "", ""
 
 
 def _codes(evs: list[dict], vendor: str) -> list[str]:
@@ -138,10 +153,13 @@ def collect_spx(pairs: list[dict]) -> tuple[list[dict], dict]:
             evid = f"{node} 提货"
         else:
             evid = "52002 到站兜底"
+        addr, zipc = _pudo_loc(ordered)
 
         rows.append({
             "物流单号": tn,
             "数据表": T_SPX,
+            "PUDO 点位": addr,
+            "PUDO 邮编": zipc,
             "下个节点供应商": (first.get("vendorName") or "").strip(),
             "供应商节点": node,
             "供应商事件描述": ep._desc(first),
@@ -175,9 +193,12 @@ def collect_lms(pairs: list[dict]) -> list[dict]:
                      and str(e.get("vendorEventCode") or "").strip() == N_PICKUP_LMS), None)
         if pick is None:
             continue
+        addr, zipc = _pudo_loc(ordered)
         rows.append({
             "物流单号": tn,
             "数据表": T_LMS,
+            "PUDO 点位": addr,
+            "PUDO 邮编": zipc,
             "下个节点供应商": (pick.get("vendorName") or "").strip(),
             "供应商节点": N_PICKUP_LMS,
             "供应商事件描述": ep._desc(pick),
@@ -200,6 +221,8 @@ def to_en(rows: list[dict]) -> list[dict]:
         out.append({
             "Tracking Number": r["物流单号"],
             "Dataset": EN["dataset"].get(r["数据表"], r["数据表"]),
+            "PUDO Location": r["PUDO 点位"],
+            "PUDO ZIP": r["PUDO 邮编"],
             "Next Node Vendor": r["下个节点供应商"],
             "Vendor Node": r["供应商节点"],
             "Vendor Event Description": r["_en_desc"] or r["供应商事件描述"],
@@ -283,11 +306,13 @@ def main() -> int:
     for k, v in by_mode.items():
         print(f"  {k}: {v} 单")
     print(f"  未入选：{drop}")
-    print(f"表二 {T_LMS}：{len(lms)} 单")
+    print(f"表二 {T_LMS}：{len(lms)} 单，涉及 {len({r['PUDO 点位'] for r in lms})} 个 PUDO 点位")
+    for r in sorted(lms, key=lambda x: x["供应商节点操作时间"], reverse=True):
+        print(f"  {r['物流单号']}  {r['PUDO 点位']} {r['PUDO 邮编']}  {r['供应商节点操作时间']}")
     print(f"汇总 {len(zh)} 行 / {len({r['物流单号'] for r in zh})} 单"
           f"（两表交集 {len(set(r['物流单号'] for r in spx) & set(r['物流单号'] for r in lms))} 单）")
 
-    W = [24, 12, 16, 20, 34, 22, 22, 24, 22]
+    W = [24, 12, 38, 10, 16, 20, 34, 22, 22, 24, 22]
     base = DATA_DIR / "PUDO汇总导出"
 
     if a.csv:
@@ -296,15 +321,16 @@ def main() -> int:
         print(f"已写出 {base.with_suffix('.csv')}")
         print(f"已写出 {base.with_name(base.name + '_EN').with_suffix('.csv')}")
     else:
+        # sheet 顺序：汇总 → PUDO 点位→LMS 经手 → PUP→SPX
         ok = write_xlsx([
             ("汇总", COLS_ZH, zh, W),
+            ("PUDO→LMS经手", COLS_ZH, lms, W),
             ("PUP→SPX", COLS_ZH, spx, W),
-            ("ARR→LMS", COLS_ZH, lms, W),
         ], base.with_suffix(".xlsx"))
         ok_en = write_xlsx([
             ("Summary", COLS_EN, en, W),
+            ("PUDO-LMS", COLS_EN, to_en(lms), W),
             ("PUP-SPX", COLS_EN, to_en(spx), W),
-            ("ARR-LMS", COLS_EN, to_en(lms), W),
         ], base.with_name(base.name + "_EN").with_suffix(".xlsx"))
         if ok and ok_en:
             print(f"已写出 {base.with_suffix('.xlsx')}")
