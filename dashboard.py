@@ -2967,6 +2967,11 @@ def _load_raw_events(keep: set | None = None) -> tuple:
     """
     files = sorted((BASE_DIR / "data").glob("_ev_cache_*.json"),
                    key=lambda p: p.stat().st_mtime, reverse=True)
+    # 整轮抓数刚写的 _ev_run.json 才是最新最全的一份（以前 dashboard 读的是
+    # lms_same_vendor.py 另存的日缓存，内容相同、白占一份磁盘）；旧的日缓存留作兜底。
+    run = BASE_DIR / "data" / "_ev_run.json"
+    if run.exists():
+        files.insert(0, run)
     for f in files:
         try:
             blob = json.loads(f.read_text(encoding="utf-8"))
@@ -2975,7 +2980,9 @@ def _load_raw_events(keep: set | None = None) -> tuple:
         out = {}
         for item in blob or []:
             rec = item.get("rec") or {}
-            tn = str(rec.get("lastMileWaybill") or rec.get("ocOrderNo") or "")
+            # _ev_run.json 用 trackingNumber，旧日缓存用 lastMileWaybill
+            tn = str(rec.get("lastMileWaybill") or rec.get("trackingNumber")
+                     or rec.get("ocOrderNo") or "")
             evs = item.get("evs") or []
             if not tn or not evs:
                 continue

@@ -96,7 +96,10 @@ def load_pairs(orders: list[dict], cfg: dict, cache: Path, workers: int,
         try:
             blob = json.loads(cache.read_text(encoding="utf-8"))
             for x in blob:
-                tn = (x.get("rec") or {}).get("lastMileWaybill") or ""
+                rec = x.get("rec") or {}
+                # _ev_run.json 的 rec 是列表接口原始行（trackingNumber），
+                # 旧日缓存写的是 {"lastMileWaybill": ...}，两种都要认
+                tn = str(rec.get("lastMileWaybill") or rec.get("trackingNumber") or "")
                 if tn:
                     cached[tn] = x.get("evs") or []
             print(f"[cache] {cache.name}：{len(cached)} 单", flush=True)
@@ -136,13 +139,9 @@ def load_pairs(orders: list[dict], cfg: dict, cache: Path, workers: int,
                 if i % 50 == 0:
                     print(f"[ev] {i}/{len(todo)}", flush=True)
 
-    # 只要本轮有新事件（自己补拉的，或从 --share 灌进来的），就刷新这份日缓存：
-    # dashboard.py 内嵌原始事件读的就是最新的 _ev_cache_lms_*.json
-    if cached and (todo or share):
-        cache.write_text(json.dumps(
-            [{"rec": {"lastMileWaybill": k}, "evs": v} for k, v in cached.items()],
-            ensure_ascii=False), encoding="utf-8")
-        print(f"[cache] 已写回 {cache.name}（{len(cached)} 单）", flush=True)
+    # 不再写回日缓存：cache 现在指向 _ev_run.json，写回会把它改成
+    # [{"rec": {"lastMileWaybill": ...}}] 结构，破坏下一轮「跳过已妥投单」的复用。
+    # dashboard.py 的原始事件也改成直接读 _ev_run.json。
 
     return [(o, cached.get(o.get("lastMileWaybill") or "", [])) for o in orders]
 
@@ -161,9 +160,10 @@ def main():
     print(f"[in] {len(orders)} 单（US，窗口 {snap['meta'].get('dateFrom')} ~ {snap['meta'].get('dateTo')}）",
           flush=True)
 
-    cache = DATA / f"_ev_cache_lms_{datetime.now().strftime('%Y%m%d')}.json"
-    if a.no_cache and cache.exists():
-        cache.unlink()
+    # 事件快照就用整轮抓数写下的 _ev_run.json（fetch_real 刚落盘，结构与日缓存一致）。
+    # 以前这里另存一份 _ev_cache_lms_<日期>.json，内容与 _ev_run.json 完全相同，
+    # 白占 35MB 且每轮新增一份；2026-11-30 起不再单独存。
+    cache = DATA / ("_none.json" if a.no_cache else "_ev_run.json")
     pairs = load_pairs(orders, cfg, cache, a.workers, share=a.share)
 
     rows, both_lm, no_create, no_drop = [], 0, 0, 0
