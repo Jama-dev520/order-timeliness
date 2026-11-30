@@ -134,8 +134,7 @@ def main() -> int:
         log("（--no-run 模式，未触发部署）")
         return 0
 
-    rt.trigger("chrome 同步 cookie")
-    log("✓ 已触发部署工作流")
+    rt.trigger("chrome 同步 cookie")   # trigger() 内部已打印「已触发部署工作流」
     ok, rid = rt.wait_run()
     if ok:
         log(f"✓ 线上部署成功（run {rid}）")
