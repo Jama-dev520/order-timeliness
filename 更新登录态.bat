@@ -53,10 +53,12 @@ echo.
 echo ================================================
 echo   第 1 步  在弹出的 Chrome 里登录 OC 后台
 echo            https://sso-portal-hk.orangeconnex.com
-echo   第 2 步  登录好了回到本窗口按回车
+echo   第 2 步  登录好了回到本窗口按【回车】
 echo ================================================
 echo.
-pause >nul
+echo   正在等待你登录 …… 现在按【回车】就开始同步
+echo.
+pause
 echo 正在同步 cookie ...
 echo.
 python sync_cookie.py
