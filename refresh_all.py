@@ -97,9 +97,11 @@ def main() -> int:
         orders = sc.fetch_real(start, end, 0, skip_delivered_days=skip_days,
                                dump_events=True)
     except Exception as exc:  # noqa: BLE001
-        # 后台对 startDate 有下限（实测 2026/10/19，约「今天往前 17 天」）。写得更早时不仅不给数据，
-        # 还会静默返回全库；scraper 的守卫会抛错，这里自动收缩窗口重试一次，避免定时任务直接挂掉。
-        if "忽略日期条件" in str(exc):
+        # 后台对 startDate 有下限，写得更早时会静默返回全库；scraper 的守卫会抛错，
+        # 这里自动收缩窗口重试一次，避免定时任务直接挂掉。
+        # 判断用 (忽略 + 日期) 两个词，别再写成整串「忽略日期条件」——实际消息是
+        # 「忽略了日期条件」，中间多一个「了」，整串匹配永远失败（2026-11-30 踩过）。
+        if "忽略" in str(exc) and "日期" in str(exc):
             fb = (datetime.now(sc.TZ_CN) - timedelta(days=16)).strftime("%Y/%m/%d 00:00:00")
             log(f"起始日 {start} 超出接口下限，本次改用 {fb} 重试（明细起点会自动收缩）")
             start = fb

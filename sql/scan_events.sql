@@ -1,8 +1,12 @@
 -- ============================================================================
 --  PUDO 扫描事件导出（MySQL 8.0+）  源表：t_trace_tracking_event_jv
---  输出 298 行 / 297 单，6 列：
+--  输出 402 行 / 401 单，6 列：
 --    Tracking Number / Event Type / Event Description / ScanDate
 --    TimeZoneOffset / timezoneID
+--
+--  时间窗口：与看板取数窗口一致，只看「该单最早事件 >= 2026/10/19 00:00（北京）」的单。
+--            不加这条，全表会多出 9 月建单、10 月才扫描的老单（单号 2xxxxx/3xxxxx）。
+--            想看全量就把 @win_start_ms 改成 0。
 --
 --  用到的列（已按 SHOW COLUMNS 对齐）：
 --    tracking_number, project_code, vendor_code, vendor_event_code,
@@ -48,6 +52,7 @@ WITH ev AS (
 ),
 ord AS (
     SELECT tn,
+           MIN(ms)                                             AS first_ms,
            MIN(IF(vc = 'PU' AND vn = 'ARR', ms, NULL))         AS arr_ms,
            MAX(IF(vc = 'PU' AND vn = 'ARR', roff, NULL))       AS arr_off,
            MAX(IF(vc = 'PU' AND vn = 'ARR', zip, NULL))        AS arr_zip,
@@ -65,6 +70,7 @@ hit AS (
         JOIN ord o ON o.tn = e.tn
         WHERE e.vc = 'SX' AND e.vn IN ('57102', '57113', '52002')
           AND o.has_arr = 1 AND o.has_pup = 1 AND o.has_abn = 0
+          AND o.first_ms >= 1792339200000   -- 2026/10/19 00:00 北京时间（窗口起点）
     ) x WHERE rn = 1
 
     UNION ALL
@@ -76,6 +82,7 @@ hit AS (
         JOIN ord o ON o.tn = e.tn
         WHERE e.vc = 'LM' AND e.vn = 'shipment.picked_up'
           AND e.ms >= o.arr_ms
+          AND o.first_ms >= 1792339200000   -- 同上，窗口起点
     ) y WHERE rn = 1
 ),
 enr AS (
