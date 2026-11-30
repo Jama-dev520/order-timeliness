@@ -5,8 +5,9 @@
 **没有 refresh token**，所以没法在后台静默续期。但只要你用带调试端口的 Chrome
 登录过，脚本就能直接把那条 cookie 搬过来——不用再走登录流程，不用输验证码。
 
-前提（一次性）：Chrome 必须以 --remote-debugging-port=9222 启动。
-双击本目录下的「启动Chrome调试.bat」即可（会先检查 Chrome 是否已退出）。
+前提：Chrome 必须以 --remote-debugging-port=9222 启动。
+日常直接双击「更新登录态.bat」（桌面的 OC-更新登录态.bat）——它会一条龙做完：
+检测端口 → 必要时自动重启 Chrome → 等你登录 → 再调本脚本。
 
 用法：
   python sync_cookie.py              # 取 cookie → 验证 → 写 .env → 推 Secret → 触发部署
@@ -27,7 +28,7 @@ from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))
-BAT = BASE / "启动Chrome调试.bat"
+BAT = BASE / "更新登录态.bat"
 
 
 def log(msg: str = "") -> None:
@@ -85,9 +86,8 @@ def main() -> int:
     if not ver:
         log(f"✗ 端口 {args.port} 连不上——Chrome 不是用调试模式启动的。")
         log()
-        log("  做法：先把 Chrome 完全退出（右上角关闭不够，任务栏里也要退掉），")
-        log(f"  再双击：{BAT.name}")
-        log("  然后用它登录 OC，回来重跑本脚本。")
+        log(f"  做法：双击「{BAT.name}」（或用桌面那个 OC-更新登录态.bat）。")
+        log("  它会问要不要自动重启 Chrome，输 Y 就行；登录 OC 后回车，剩下的它自己做完。")
         return 2
 
     log(f"✓ 已连上浏览器：{ver.get('Browser')}（{ver.get('webSocketDebuggerUrl', '')[:40]}…）")
