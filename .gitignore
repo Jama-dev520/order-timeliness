@@ -28,3 +28,6 @@ data/_*.png
 # 仓库里留着旧的 data.bin 只会让 clone 变大，而且口令一换旧密文就是垃圾。
 site/
 
+
+# 调试用独立 Chrome 配置目录（不要提交）
+.chrome-debug/
