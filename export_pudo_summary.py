@@ -48,6 +48,26 @@ STATION_NODE = "52002"                   # 到站扫描（推断兜底）
 EVID_NODES = PICK_NODES + (STATION_NODE,)
 ABNORMAL = {"001": "丢件", "002": "寄件人取回"}
 
+# 美国 50 州 + DC + PR。PUDO 点位的州不在其中 = 非美国点位。
+# 已知案例：温哥华测试点 2838 E Hastings St, Unit 113, Vancouver BC —— 这类单的 SPX 事件
+# 既无 oprState 也无 zip，时区只能靠 oprTimeZone 兜底，会被推成 America/Los_Angeles，
+# 但 offset 又取到 +08:00，TimeZoneOffset 与 timezoneID 自相矛盾（USPDPPS6000061413N /
+# UDPDPPS0000003223N）。口径上 PUDO 首程本来就只看美国点位，直接剔除。
+US_STATES = set(
+    "AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO "
+    "MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY PR".split())
+
+
+def _pudo_in_us(ordered: list[dict]) -> bool:
+    """PUDO ARR 的点位是否在美国。state 缺失时放行（交给时区兜底逻辑判）。"""
+    arr = next((e for e in ordered
+                if str(e.get("vendorCode") or "").upper() == PUDO
+                and str(e.get("vendorEventCode") or "").strip() == N_ARR), None)
+    if not arr:
+        return False
+    st = str(arr.get("oprState") or "").strip().upper()
+    return (not st) or st in US_STATES
+
 T_SPX = "PUP→SPX"
 T_LMS = "PUDO→LMS经手"
 
@@ -136,7 +156,7 @@ def _test_mask(pairs: list[dict]) -> list[bool]:
 
 def collect_spx(pairs: list[dict]) -> tuple[list[dict], dict]:
     """表一：PUDO 备货完成（ARR + PUP）后进入 SPX 网络。"""
-    rows, drop = [], {"无ARR": 0, "无PUP": 0, "异常001/002": 0, "无SPX证据": 0}
+    rows, drop = [], {"无ARR": 0, "无PUP": 0, "异常001/002": 0, "无SPX证据": 0, "非美国点位": 0}
     for item in pairs:
         rec = item.get("rec") or {}
         tn = str(rec.get("trackingNumber") or rec.get("lastMileWaybill") or "").strip()
@@ -155,6 +175,9 @@ def collect_spx(pairs: list[dict]) -> tuple[list[dict], dict]:
             continue
         if any(c in ABNORMAL for c in pu):
             drop["异常001/002"] += 1
+            continue
+        if not _pudo_in_us(ordered):
+            drop["非美国点位"] += 1
             continue
 
         cand = [e for e in ordered
@@ -215,6 +238,8 @@ def collect_lms(pairs: list[dict]) -> list[dict]:
                      if str(e.get("vendorCode") or "").upper() == LMS
                      and str(e.get("vendorEventCode") or "").strip() == N_PICKUP_LMS), None)
         if pick is None:
+            continue
+        if not _pudo_in_us(ordered):
             continue
         addr, zipc = _pudo_loc(ordered)
         rows.append({

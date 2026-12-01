@@ -1,12 +1,12 @@
 -- ============================================================================
 --  PUDO 扫描事件导出（MySQL 8.0+）  源表：t_trace_tracking_event_jv
---  输出 402 行 / 401 单，6 列：
+--  输出与 data/PUDO扫描事件.xlsx 一致（2026-11-30 快照：582 行 / 581 单），6 列：
 --    Tracking Number / Event Type / Event Description / ScanDate
 --    TimeZoneOffset / timezoneID
 --
 --  时间窗口：与看板取数窗口一致，只看「该单最早事件 >= 2026/10/19 00:00（北京）」的单。
 --            不加这条，全表会多出 9 月建单、10 月才扫描的老单（单号 2xxxxx/3xxxxx）。
---            想看全量就把 @win_start_ms 改成 0。
+--            想看全量就把 hit 两处 1792339200000 改成 0。
 --
 --  用到的列（已按 SHOW COLUMNS 对齐）：
 --    tracking_number, project_code, vendor_code, vendor_event_code,
@@ -17,6 +17,14 @@
 --    表一 PUP→SPX  前置 PU/ARR（vendor=PUDO）+ PU/PUP，排除 PU/001 丢件、PU/002 取回
 --                  证据 首个 SPX 节点 ∈ {57102, 57113, 52002}
 --    表二 ARR→LMS  首个 PU/ARR 之后的第一条 LM/shipment.picked_up（不要求紧邻）
+--
+--  两条剔除规则（2026-12-01 加）：
+--  ① PUDO ARR 的 opr_state 必须是美国 50 州 + DC + PR。
+--     温哥华测试点位（2838 E Hastings St, Unit 113, Vancouver BC）会带 opr_state='BC'，
+--     BC 既不在州列表、zip 也为空 → TimeZoneID 推不出来（NULL）、TimeZoneOffset 只能靠
+--     opr_timezone 兜底成 +08:00，两列明显打架。实例：USPDPPS6000061413N、UDPDPPS0000003223N
+--  ② 最终推不出 timezoneID 的行不出（tzid IS NULL）。这是数据质量兜底：
+--     offset 和 IANA 名对不上时，宁可不给，也不给一行自相矛盾的记录
 --
 --  时间口径：毫秒时间戳 → UTC → 扫描地墙钟时间。
 --            表里 opr_time 本身已是当地时间，但它与 opr_timestamp/opr_timezone 偶有
@@ -56,11 +64,28 @@ ord AS (
            MIN(IF(vc = 'PU' AND vn = 'ARR', ms, NULL))         AS arr_ms,
            MAX(IF(vc = 'PU' AND vn = 'ARR', roff, NULL))       AS arr_off,
            MAX(IF(vc = 'PU' AND vn = 'ARR', zip, NULL))        AS arr_zip,
+           MAX(IF(vc = 'PU' AND vn = 'ARR', st, NULL))         AS arr_st,
            MAX(IF(vc = 'PU' AND vn = 'ARR', 1, 0))             AS has_arr,
            MAX(IF(vc = 'PU' AND vn = 'PUP', 1, 0))             AS has_pup,
            MAX(IF(vc = 'PU' AND vn IN ('001', '002'), 1, 0))   AS has_abn
     FROM ev
     GROUP BY tn
+),
+-- 美国 50 州 + DC + PR。PUDO ARR 的州不在其中视为非美国点位（如加拿大 BC/ON）直接剔除
+us_states AS (
+    SELECT 'AL' AS st UNION ALL SELECT 'AK' UNION ALL SELECT 'AZ' UNION ALL SELECT 'AR'
+    UNION ALL SELECT 'CA' UNION ALL SELECT 'CO' UNION ALL SELECT 'CT' UNION ALL SELECT 'DE'
+    UNION ALL SELECT 'DC' UNION ALL SELECT 'FL' UNION ALL SELECT 'GA' UNION ALL SELECT 'HI'
+    UNION ALL SELECT 'ID' UNION ALL SELECT 'IL' UNION ALL SELECT 'IN' UNION ALL SELECT 'IA'
+    UNION ALL SELECT 'KS' UNION ALL SELECT 'KY' UNION ALL SELECT 'LA' UNION ALL SELECT 'ME'
+    UNION ALL SELECT 'MD' UNION ALL SELECT 'MA' UNION ALL SELECT 'MI' UNION ALL SELECT 'MN'
+    UNION ALL SELECT 'MS' UNION ALL SELECT 'MO' UNION ALL SELECT 'MT' UNION ALL SELECT 'NE'
+    UNION ALL SELECT 'NV' UNION ALL SELECT 'NH' UNION ALL SELECT 'NJ' UNION ALL SELECT 'NM'
+    UNION ALL SELECT 'NY' UNION ALL SELECT 'NC' UNION ALL SELECT 'ND' UNION ALL SELECT 'OH'
+    UNION ALL SELECT 'OK' UNION ALL SELECT 'OR' UNION ALL SELECT 'PA' UNION ALL SELECT 'RI'
+    UNION ALL SELECT 'SC' UNION ALL SELECT 'SD' UNION ALL SELECT 'TN' UNION ALL SELECT 'TX'
+    UNION ALL SELECT 'UT' UNION ALL SELECT 'VT' UNION ALL SELECT 'VA' UNION ALL SELECT 'WA'
+    UNION ALL SELECT 'WV' UNION ALL SELECT 'WI' UNION ALL SELECT 'WY' UNION ALL SELECT 'PR'
 ),
 hit AS (
     SELECT * FROM (
@@ -71,6 +96,7 @@ hit AS (
         WHERE e.vc = 'SX' AND e.vn IN ('57102', '57113', '52002')
           AND o.has_arr = 1 AND o.has_pup = 1 AND o.has_abn = 0
           AND o.first_ms >= 1792339200000   -- 2026/10/19 00:00 北京时间（窗口起点）
+          AND (o.arr_st IS NULL OR o.arr_st IN (SELECT st FROM us_states))   -- 剔除 BC/ON 等非美国点位
     ) x WHERE rn = 1
 
     UNION ALL
@@ -83,6 +109,7 @@ hit AS (
         WHERE e.vc = 'LM' AND e.vn = 'shipment.picked_up'
           AND e.ms >= o.arr_ms
           AND o.first_ms >= 1792339200000   -- 同上，窗口起点
+          AND (o.arr_st IS NULL OR o.arr_st IN (SELECT st FROM us_states))   -- 同上
     ) y WHERE rn = 1
 ),
 enr AS (
@@ -164,4 +191,5 @@ SELECT tn                                                       AS `Tracking Num
               LPAD((ABS(off_sec) % 3600) DIV 60, 2, '0'))       AS `TimeZoneOffset`,
        tzid                                                     AS `timezoneID`
 FROM f
+WHERE tzid IS NOT NULL      -- 时区推不出来的行不出（offset 与 IANA 名会对不上）
 ORDER BY ScanDate DESC, `Tracking Number`;
