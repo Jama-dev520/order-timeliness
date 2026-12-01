@@ -1,6 +1,6 @@
 -- ============================================================================
 --  PUDO 扫描事件导出（MySQL 8.0+）  源表：t_trace_tracking_event_jv
---  输出与 data/PUDO扫描事件.xlsx 一致（2026-11-30 快照：582 行 / 581 单），6 列：
+--  输出与 data/PUDO扫描事件.xlsx 一致（2026-12-01 快照：674 行 / 673 单），6 列：
 --    Tracking Number / Event Type / Event Description / ScanDate
 --    TimeZoneOffset / timezoneID
 --
