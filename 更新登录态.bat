@@ -11,25 +11,35 @@ for %%P in (
   "%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"
   "%LocalAppData%\Google\Chrome\Application\chrome.exe"
 ) do if exist %%P set "CHROME=%%~P"
-
 if "!CHROME!"=="" (
   echo [X] 没找到 chrome.exe，请把 Chrome 装到默认路径再跑
   pause
   exit /b 1
 )
 
-rem ---- 找 python ----
+rem ---- 找 python：必须能 import playwright ----
+rem 注意 where python 可能命中 Microsoft Store 的假 python
+rem （AppInstallerPythonRedirector.exe），它什么都不执行就返回 0，
+rem 会让「同步」看起来成功。所以逐个试 + 真跑一次 import 才算数。
 set "PY="
-where python >nul 2>&1 && set "PY=python"
-if "!PY!"=="" (
-  where py >nul 2>&1 && set "PY=py"
+call :TRYPY "%~dp0.venv\Scripts\python.exe"
+for /d %%D in ("%USERPROFILE%\.workbuddy\binaries\python\versions\*") do (
+  if not defined PY call :TRYPY "%%~D\python.exe"
 )
-if "!PY!"=="" (
-  echo [X] 没找到 python，请确认已加入 PATH
+for /f "delims=" %%P in ('where python 2^>nul') do (
+  if not defined PY call :TRYPY "%%P"
+)
+for /f "delims=" %%P in ('where py 2^>nul') do (
+  if not defined PY call :TRYPY "%%P"
+)
+if not defined PY (
+  echo [X] 没找到装了 playwright 的 python
+  echo     装一个：https://www.python.org/downloads/
+  echo     然后执行：python -m pip install playwright requests openpyxl
   pause
   exit /b 1
 )
-echo [=] 用解释器：!PY!
+echo [=] 解释器：!PY!
 echo.
 
 netstat -ano | findstr /R /C:":!PORT!.*LISTENING" >nul 2>&1
@@ -39,7 +49,6 @@ if not errorlevel 1 (
 )
 
 if not exist "!PROFILE!" mkdir "!PROFILE!"
-
 echo 正在起专用 Chrome（调试端口 !PORT!）...
 echo   配置目录：!PROFILE!
 echo   这是独立配置，不会动你日常用的 Chrome，两个可以同时开
@@ -54,8 +63,7 @@ set /a WAITN+=1
 if !WAITN! GEQ 25 (
   echo.
   echo [X] 调试端口 25 秒没起来，同步终止
-  echo     Chrome 版本太旧或公司策略限制了调试端口，装个新版 Chrome：
-  echo     https://www.google.com/chrome/
+  echo     新版 Chrome 才能开调试端口：https://www.google.com/chrome/
   pause
   exit /b 1
 )
@@ -74,10 +82,12 @@ echo   现在等待你登录 —— 登录完按回车就开始同步
 echo.
 pause
 echo.
+for %%F in (".env") do set "MT0=%%~tF"
 echo 正在同步 cookie ...
 echo.
-%PY% sync_cookie.py
+"!PY!" sync_cookie.py
 set RC=!errorlevel!
+for %%F in (".env") do set "MT1=%%~tF"
 echo.
 if not "!RC!"=="0" (
   echo [X] 同步失败（退出码 !RC!），看上面报错。常见原因：
@@ -85,8 +95,22 @@ if not "!RC!"=="0" (
   echo     2. 端口 !PORT! 被别的程序占着 —— 关掉那个程序
   echo     3. 网络连不上 OC 接口 —— 确认能打开后台页面
 ) else (
-  echo [OK] 同步完成，cookie 已写入 .env 和 GitHub Secret
-  echo      有效期 24 小时，明天这个时候再来一次
+  if "!MT0!"=="!MT1!" (
+    echo [X] 命令跑完了但 .env 没变化 —— 同步其实没生效
+    echo     多半是 python 解释器不对，把上面 [=] 解释器那行发我
+  ) else (
+    echo [OK] 同步完成，cookie 已写入 .env 和 GitHub Secret
+    echo      有效期 24 小时，明天这个时候再来一次
+  )
 )
 echo.
 pause
+exit /b 0
+
+:TRYPY
+if defined PY goto :eof
+if not exist "%~1" goto :eof
+"%~1" -c "import playwright,requests,openpyxl" >nul 2>&1
+if errorlevel 1 goto :eof
+set "PY=%~1"
+goto :eof
