@@ -469,6 +469,83 @@ def test_flags(rows: list[tuple[str, str, str]], min_hits: int = 2) -> list[bool
     return flags
 
 
+# 同名批量推定阈值：真实业务里同一个人（收件人）在一轮窗口内最多几单，
+# 造数/压测会拿一个假名字灌几千单（2026-12-01 17:00-18:00 有 10,009 单收件人全叫 Joe）。
+TEST_BATCH_DUP_MIN = int(os.getenv("OC_TEST_DUP_NAME_MIN", "50"))
+
+
+def _name_key(name: str) -> str:
+    return re.sub(r"[\s._\-&,]+", "", (name or "")).upper()
+
+
+def drop_test_batches(records: list[dict]) -> tuple[list[dict], list[dict]]:
+    """**前置**剔除测试单（在拉事件之前），返回 (保留, 剔除)。
+
+    三级判定：
+      1. 占位名/占位地址（`TEST` / `Dummy` / `OC TestTo` …）—— 复用 `looks_like_test`；
+      2. 同名批量 —— 同一收件人姓名在本次窗口出现 >= `OC_TEST_DUP_NAME_MIN`（默认 50）次，
+         判为造数批次，整批剔除；
+      3. 同地址批量 —— 与 2 同理，按地址兜底（姓名换着灌时也能拦住）。
+
+    第 2/3 级只在**整批**上生效（命中就整名字/整地址剔除），不会零散误杀单张真单。
+    """
+    if not records:
+        return records, []
+
+    def key_of(r, field):
+        return _name_key(r.get(field) or "")
+
+    name_cnt: dict[str, int] = {}
+    addr_cnt: dict[str, int] = {}
+    for r in records:
+        nk = key_of(r, "consigneeFullName")
+        ak = addr_key(r.get("consigneeAddr1") or "")
+        if nk:
+            name_cnt[nk] = name_cnt.get(nk, 0) + 1
+        if ak:
+            addr_cnt[ak] = addr_cnt.get(ak, 0) + 1
+
+    kept, dropped = [], []
+    why: dict[str, int] = {}
+    for r in records:
+        nk = key_of(r, "consigneeFullName")
+        ak = addr_key(r.get("consigneeAddr1") or "")
+        reason = ""
+        if looks_like_test(r.get("consigneeFullName") or "", r.get("consigneeAddr1") or ""):
+            reason = "占位名/地址"
+        elif nk and name_cnt.get(nk, 0) >= TEST_BATCH_DUP_MIN:
+            reason = "同名批量"
+        elif ak and addr_cnt.get(ak, 0) >= TEST_BATCH_DUP_MIN:
+            reason = "同地址批量"
+        if reason:
+            dropped.append(dict(r, _drop_reason=reason))
+            why[reason] = why.get(reason, 0) + 1
+        else:
+            kept.append(r)
+
+    if dropped:
+        top_names = sorted(((c, n) for n, c in name_cnt.items() if c >= TEST_BATCH_DUP_MIN),
+                           reverse=True)[:3]
+        print(f"[real] 前置剔除 {len(dropped)} 单测试单（" +
+              "、".join(f"{k} {v}" for k, v in why.items()) + "）")
+        if top_names:
+            print("[real]   同名批次：" +
+                  "、".join(f"{n or '(空)'}×{c}" for c, n in top_names))
+        try:
+            (DATA_DIR / "_test_dropped.json").write_text(
+                json.dumps([{"trackingNumber": d.get("trackingNumber"),
+                             "consignee": d.get("consigneeFullName"),
+                             "addr": d.get("consigneeAddr1"),
+                             "created": d.get("orderCreatedTimeWithZone"),
+                             "reason": d.get("_drop_reason")} for d in dropped],
+                           ensure_ascii=False, indent=1),
+                encoding="utf-8")
+            print(f"[real]   剔除明细 -> data/_test_dropped.json")
+        except Exception as exc:  # noqa: BLE001
+            print(f"[real]   写剔除明细失败：{exc}")
+    return kept, dropped
+
+
 
 
 # ---------------------------------------------------------------------------
@@ -999,15 +1076,39 @@ def fetch_one_region(s, cfg, date_from, date_to, max_orders=0, workers=12,
         print(f"       地址 {_url(API['list'], cfg)}")
         return []
 
-    # 日期守卫：后台对 startDate 有硬下限（实测 2026/10/19，约「今天往前 17 天」）。
-    # 早于下限时它**不报错**，而是静默忽略时间条件、返回全库（US 约 2.5 万单）。
-    # 不拦的话会白拉几万单、还算出一堆 10 月之前的脏口径。
+    # 日期守卫：后台对 startDate 有硬下限，早于下限时它**不报错**，而是静默忽略时间条件
+    # 返回全库。但「超阈值」也可能是真实单量暴涨（2026-12-01 单日 10605 单，正常约 400），
+    # 所以不能一见超阈值就报错，要复核一次：把起始日往后挪一天，
+    #   · 真·忽略时间条件 → 总量几乎不变（差值 < 1%）
+    #   · 只是单量暴涨     → 总量按天减少（挪掉的那天有真实单量）
     if total > SANITY_MAX_ORDERS:
-        raise RuntimeError(
-            f"{cfg['code']} 返回 {total} 单，明显是后台忽略了日期条件（startDate={date_from} "
-            f"早于接口下限）。接口只放最近约 17 天的数据，请把 OC_START_DATE 调到下限之后，"
-            f"否则会拉全库。"
-        )
+        probe_ok = False
+        try:
+            d_from = datetime.strptime(str(date_from).split()[0], "%Y/%m/%d")
+            d_to = datetime.strptime(str(date_to).split()[0], "%Y/%m/%d")
+            span_days = (d_to - d_from).days
+            if span_days < 8:
+                # 窗口太短，挪起始日没有意义；短窗口还能超阈值只能是真单量
+                probe_ok = True
+                print(f"[real] 单量超阈值 {SANITY_MAX_ORDERS}（{total} 单），"
+                      f"但窗口只有 {span_days} 天 → 判定为真实单量，继续抓")
+            else:
+                probe_from = (d_from + timedelta(days=7)).strftime("%Y/%m/%d")
+                _, total_next = fetch_list(s, f"{probe_from} 00:00:00", date_to,
+                                           limit=1, cfg=cfg)
+                # 真·忽略时间条件时，挪 7 天总量几乎不变；真单量会掉掉这 7 天的量
+                if total - total_next > max(100, int(total * 0.005)):
+                    probe_ok = True
+                    print(f"[real] 单量超阈值 {SANITY_MAX_ORDERS}（{total} 单），"
+                          f"但起始日挪 7 天后降到 {total_next} 单 → 判定为真实单量，继续抓")
+        except Exception as exc:  # noqa: BLE001
+            print(f"[real] 日期守卫复核失败：{exc}")
+        if not probe_ok:
+            raise RuntimeError(
+                f"{cfg['code']} 返回 {total} 单，且把起始日往后挪 7 天后总量基本不变，"
+                f"判定为后台忽略了日期条件（startDate={date_from} 早于接口下限）。"
+                f"请把 OC_START_DATE 调到下限之后，否则会拉全库。"
+            )
 
     print(f"[real] {cfg['code']}（{cfg['label']}）路向 {cfg['dest'] or '不限'}，"
           f"{date_from} ~ {date_to}，共 {total} 单")
@@ -1025,6 +1126,10 @@ def fetch_one_region(s, cfg, date_from, date_to, max_orders=0, workers=12,
             break
     if max_orders:
         records = records[:max_orders]
+
+    # 前置剔除测试单：必须在拉事件之前做 —— 造数批次动辄上万单，
+    # 放进去就是上万个无用的事件请求，还会把看板总量和异常清单一起污染。
+    records, n_dropped = drop_test_batches(records)
 
     n_skip = sum(1 for r in records
                  if (r.get("trackingNumber") or "") in skip)
