@@ -911,6 +911,9 @@ def _session():
     import requests
 
     s = requests.Session()
+    # 别走环境变量里的代理（本机有 https_proxy=http://127.0.0.1:58839 这类内部代理，
+    # 走它打 OC 接口会 ProxyError / 读超时）。verify_cookie 里一直是这么干的。
+    s.trust_env = False
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                       "(KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36",
@@ -1112,18 +1115,53 @@ def fetch_one_region(s, cfg, date_from, date_to, max_orders=0, workers=12,
 
     print(f"[real] {cfg['code']}（{cfg['label']}）路向 {cfg['dest'] or '不限'}，"
           f"{date_from} ~ {date_to}，共 {total} 单")
+    # 翻页并发：单页实测 6~14 秒（本机网络），串行抓 170 页要半小时以上，
+    # 经常没跑完 cookie 就到期（服务端 24h 硬过期，不会滑动续期）。
+    # 4 路并发实测 100 页零报错、吞吐约 2 秒/页，能压到 5 分钟以内。
+    # 每页用独立 session：requests.Session 的连接池在高并发下容易互相拖慢。
     records = list(first)
-    page = 2
-    while len(records) < total and first:
-        if max_orders and len(records) >= max_orders:
-            break
-        batch, _ = fetch_list_retry(s, date_from, date_to, page=page, limit=100, cfg=cfg)
-        if not batch:
-            break
-        records.extend(batch)
-        page += 1
-        if page > 300:
-            break
+    page_limit = min(300, (total + 99) // 100)
+    if first and page_limit >= 2:
+        def _grab(p):
+            try:
+                batch, _ = fetch_list_retry(_session(), date_from, date_to,
+                                            page=p, limit=100, cfg=cfg)
+                return p, batch
+            except Exception as exc:  # noqa: BLE001
+                print(f"[real] 第 {p} 页最终失败：{type(exc).__name__}")
+                return p, []
+
+        t_list = time.time()
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = sorted(pool.map(_grab, range(2, page_limit + 1)),
+                             key=lambda x: x[0])
+
+        # 并发下服务端会偶发返回空页（不报错、http 200、data=[]），
+        # 每页就是 100 单凭空消失。实测 172 页里能空 38 页、丢 3858 单。
+        # 所以主线程串行补抓空页，最多两轮；真·空页补了还是空，只多花几秒。
+        for rnd in range(2):
+            empties = [p for p, b in results if not b]
+            if not empties:
+                break
+            print(f"[real] 空页补抓第 {rnd + 1} 轮：{len(empties)} 页")
+            fixed = {}
+            for p in empties:
+                try:
+                    batch, _ = fetch_list_retry(s, date_from, date_to,
+                                                page=p, limit=100, cfg=cfg)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[real] 第 {p} 页补抓失败：{type(exc).__name__}")
+                    batch = []
+                fixed[p] = batch
+            results = [(p, fixed.get(p) or b) for p, b in results]
+
+        for p, batch in results:
+            if batch:
+                records.extend(batch)
+        miss = page_limit - 1 - sum(1 for _, b in results if b)
+        print(f"[real] 列表翻页 {page_limit - 1} 页并发完成，"
+              f"{time.time() - t_list:.0f}s，共 {len(records)} 条"
+              + (f"（{miss} 页仍为空）" if miss else ""))
     if max_orders:
         records = records[:max_orders]
 
