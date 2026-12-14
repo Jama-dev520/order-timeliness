@@ -469,7 +469,7 @@ TEMPLATE = r"""<!DOCTYPE html>
       <span class="x" id="alertClear">清除筛选</span>
     </div>
     <div class="toolbar">
-      <input id="search" placeholder="搜索单号 / 参考号 / 收件人 / 州 / 产品…"/>
+      <input id="search" placeholder="搜索单号 / 参考号 / 收件人 / 州 / 产品 / 节点(SCAUS002)…"/>
       <select id="vendorFilter"><option value="">全部 RDC</option></select>
       <select id="dropFilter"><option value="">全部投递方</option></select>
       <select id="statusFilter"><option value="">全部状态</option></select>
@@ -1478,13 +1478,20 @@ function renderTable(resetPage){
   let rows = ORDERS.slice();
   if (query) {
     const q = query.toLowerCase();
+    /* 节点号也要能搜：57102 / 52002 这类是 SPX、PUDO 的作业节点，
+       之前只搜单号/收件人，输入节点号会得到「没有匹配的订单」，
+       而这恰恰是查「哪批包裹在这个节点交接」最常用的入口。 */
     rows = rows.filter(o => (o.ocOrderNo||'').toLowerCase().includes(q)
       || (o.referenceNumber||'').toLowerCase().includes(q)
       || (o.lastMileWaybill||'').toLowerCase().includes(q)
       || (o.consignee||'').toLowerCase().includes(q)
       || (o.destState||'').toLowerCase().includes(q)
       || (o.product||'').toLowerCase().includes(q)
-      || srcOf(o).toLowerCase().includes(q));
+      || srcOf(o).toLowerCase().includes(q)
+      || (o.outNodeCode||'').toLowerCase().includes(q)
+      || (o.spxPickupCode||'').toLowerCase().includes(q)
+      || (o.dropLocationId||'').toLowerCase().includes(q)
+      || (o.latestCode||'').toLowerCase().includes(q));
   }
   if (vendorFilter) rows = rows.filter(o => (o.vendor || '—') === vendorFilter);
   if (dropFilter) rows = rows.filter(o => (o.dropVendor || '未投递') === dropFilter);
