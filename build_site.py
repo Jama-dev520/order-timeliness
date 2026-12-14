@@ -67,6 +67,42 @@ def encrypt(payload: dict, password: str) -> bytes:
     return MAGIC + struct.pack(">I", ITERATIONS) + salt + iv + ct
 
 
+def encode_orders_cols(orders: list) -> dict:
+    """把订单列表按列编码（列式 + 字典 + 布尔/int 数组），客户端 decodeOrders 还原成原对象数组。
+
+    关键点：
+    - 字符串列取值种类少（<300）才做字典，高基数列（单号/时间/地址）保持原数组——
+      字典下标会把相近的记录打乱，gzip 反而更差（实测 12k 单：709KB vs 898KB）。
+    - None 在字符串列里用 -1 表示（与空串 '' 区分开）；布尔列用 0/1 + b 标记；
+      数值列（小时数等）原样存数组，null 保留。
+    没有这层编码：订单 JSON 1.3MB(gzip)；编码后约 0.7MB。
+    """
+    if not orders:
+        return {"__col": {}}
+    keys = list(orders[0].keys())
+    cols = {}
+    for k in keys:
+        vals = [o.get(k) for o in orders]
+        if all(v is None or isinstance(v, str) for v in vals):
+            dic, idx, iv = [], {}, []
+            for v in vals:
+                if v is None:
+                    iv.append(-1)
+                    continue
+                j = idx.get(v)
+                if j is None:
+                    j = len(dic)
+                    idx[v] = j
+                    dic.append(v)
+                iv.append(j)
+            cols[k] = {"d": dic, "i": iv} if len(dic) < 300 else {"v": vals}
+        elif all(v is None or isinstance(v, bool) for v in vals):
+            cols[k] = {"v": [None if v is None else (1 if v else 0) for v in vals], "b": 1}
+        else:
+            cols[k] = {"v": vals}
+    return {"__col": cols}
+
+
 LOCK_CSS = """
 #lockWrap{position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;
   background:#f6f6f4;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
@@ -107,13 +143,8 @@ UNLOCK_JS = r"""
 
   function setMsg(t){ msg.textContent = t || ''; }
 
-  async function fetchData(pw){
-    var res = await fetch('data.bin', {cache: 'no-store'});
-    if (!res.ok) throw new Error('数据文件加载失败（' + res.status + '）');
-    // 记下这个数据包的身份，供「刷新数据 → 检查有没有新数据」比对（HTTP 头，无业务含义）
-    window.__OC_BIN_SIG = res.headers.get('etag') || res.headers.get('last-modified')
-                          || res.headers.get('content-length') || '';
-    var buf = await res.arrayBuffer();
+  /* 解密一个 OC 数据包（data.bin / events.bin 同格式：magic + 参数 + AES-GCM(gzip(JSON))） */
+  async function decryptBuf(buf, pw){
     var magic = new TextDecoder().decode(new Uint8Array(buf, 0, 5));
     if (magic !== 'OCDB1') throw new Error('数据文件格式不对');
     var iter = new DataView(buf).getUint32(5);
@@ -139,9 +170,47 @@ UNLOCK_JS = r"""
     return JSON.parse(text);
   }
 
-  function boot(d){
+  /* 订单列式编码还原：build_site.py 把 orders 按列存（字典 + 下标），
+     上完单后体积约减半；老格式（直接是数组）原样兼容。 */
+  function decodeOrders(x){
+    if (!x || !x.__col) return Array.isArray(x) ? x : [];
+    var c = x.__col, keys = Object.keys(c);
+    var n = 0;
+    for (var i = 0; i < keys.length; i++) {
+      var col = c[keys[i]];
+      var len = col.i ? col.i.length : col.v.length;
+      if (len > n) n = len;
+    }
+    var out = new Array(n);
+    for (var r = 0; r < n; r++) out[r] = {};
+    for (var j = 0; j < keys.length; j++) {
+      var k = keys[j], cc = c[k];
+      if (cc.i) {
+        var d = cc.d, idx = cc.i;
+        for (var r2 = 0; r2 < n; r2++) {
+          var q = idx[r2];
+          out[r2][k] = q < 0 ? null : d[q];
+        }
+      } else if (cc.b) {
+        var vb = cc.v;
+        for (var r3 = 0; r3 < n; r3++) {
+          var bv = vb[r3];
+          out[r3][k] = bv === null || bv === undefined ? null : !!bv;
+        }
+      } else {
+        var v = cc.v;
+        for (var r4 = 0; r4 < n; r4++) out[r4][k] = v[r4];
+      }
+    }
+    return out;
+  }
+
+  var _pw = null;
+
+  function boot(d, pw){
+    _pw = pw;
     window.META = d.meta;
-    window.ALL = d.orders;
+    window.ALL = decodeOrders(d.orders);
     window.CROSS = d.cross;
     window.DROPOFF = d.dropoff;
     window.LMSSAME = d.lmsSame;
@@ -149,9 +218,42 @@ UNLOCK_JS = r"""
     window.RAW_SNAP = d.rawSnap || '';
     window.RAW_CUTOFF = d.rawCut || '';
     window.RAW_DAYS = d.rawDays || 0;
+    window.__OC_RAW_READY = false;
+    window.__OC_RAW_PROMISE = null;
+    /* 原始事件拆在 events.bin，点开轨迹抽屉时才加载（dashboard.py 的 openTrace 会调它） */
+    window.__OCEnsureRaw = function(){
+      if (window.__OC_RAW_READY) return Promise.resolve(true);
+      if (window.__OC_RAW_PROMISE) return window.__OC_RAW_PROMISE;
+      window.__OC_RAW_PROMISE = (async function(){
+        var res = await fetch('events.bin', {cache: 'no-cache'});
+        if (!res.ok) throw new Error('events.bin 加载失败（' + res.status + '）');
+        var buf = await res.arrayBuffer();
+        var e = await decryptBuf(buf, _pw);
+        window.RAW = e.raw || {};
+        window.RAW_SNAP = e.rawSnap || window.RAW_SNAP || '';
+        window.RAW_CUTOFF = e.rawCut || window.RAW_CUTOFF || '';
+        window.RAW_DAYS = e.rawDays || window.RAW_DAYS || 0;
+        window.__OC_RAW_READY = true;
+        return true;
+      })().catch(function(err){
+        window.__OC_RAW_PROMISE = null;   /* 失败后允许下次点击重试 */
+        throw err;
+      });
+      return window.__OC_RAW_PROMISE;
+    };
     var w = document.getElementById('lockWrap');
     if (w) w.remove();
     window.__start();
+  }
+
+  async function fetchData(pw){
+    /* no-cache：仍向服务器校验，数据没变走 304 复用缓存（no-store 会每次整包重下） */
+    var res = await fetch('data.bin', {cache: 'no-cache'});
+    if (!res.ok) throw new Error('数据文件加载失败（' + res.status + '）');
+    // 记下这个数据包的身份，供「刷新数据 → 检查有没有新数据」比对（HTTP 头，无业务含义）
+    window.__OC_BIN_SIG = res.headers.get('etag') || res.headers.get('last-modified')
+                          || res.headers.get('content-length') || '';
+    return decryptBuf(await res.arrayBuffer(), pw);
   }
 
   async function tryUnlock(pw, remember){
@@ -161,7 +263,7 @@ UNLOCK_JS = r"""
       var d = await fetchData(pw);
       if (remember) { try { sessionStorage.setItem(SS_KEY, pw); } catch (e) {} }
       setMsg('');
-      boot(d);
+      boot(d, pw);
     } catch (e) {
       btn.disabled = false;
       setMsg(e.message || String(e));
@@ -282,6 +384,18 @@ def build(out_dir: Path, password: str) -> tuple[Path, Path]:
     payload = dashboard.SECURE_PAYLOAD
     if not payload:
         raise SystemExit("render(secure=True) 没有产出 SECURE_PAYLOAD")
+    payload = dict(payload)
+    # 原始事件单独打包成 events.bin：这是最大的一块（12k 单时裸 JSON 36MB），
+    # 首屏完全用不到，点开轨迹抽屉时才加载（index.html 里的 __OCEnsureRaw）
+    raw_map = payload.pop("raw", {}) or {}
+    events_payload = {
+        "raw": raw_map,
+        "rawSnap": payload.get("rawSnap", ""),
+        "rawCut": payload.get("rawCut", ""),
+        "rawDays": payload.get("rawDays", 0),
+    }
+    # 订单按列编码，字段名只存一份、重复取值走字典，首屏数据包约减半
+    payload["orders"] = encode_orders_cols(payload.get("orders") or [])
 
     # 关掉自动启动：数据要先解密才能跑 __start()
     head_probe = "</head>"
@@ -303,6 +417,8 @@ def build(out_dir: Path, password: str) -> tuple[Path, Path]:
     (out_dir / "index.html").write_text(html, encoding="utf-8")
     blob = encrypt(payload, password)
     (out_dir / "data.bin").write_bytes(blob)
+    ev_blob = encrypt(events_payload, password)
+    (out_dir / "events.bin").write_bytes(ev_blob)
 
     # 本地实时模式的静态资源：代理脚本 + 计算链源码
     live_out = out_dir / "live"
@@ -324,7 +440,8 @@ def build(out_dir: Path, password: str) -> tuple[Path, Path]:
     (out_dir / "robots.txt").write_text("User-agent: *\nDisallow: /\n", encoding="utf-8")
 
     print(f"[site] index.html  {len(html)/1048576:.2f} MB")
-    print(f"[site] data.bin    {len(blob)/1024:.0f} KB（gzip {len(gzip.compress(json.dumps(payload, ensure_ascii=False).encode('utf-8'), 9))/1024:.0f} KB）")
+    print(f"[site] data.bin    {len(blob)/1024:.0f} KB（订单列式编码，首屏只下这个）")
+    print(f"[site] events.bin  {len(ev_blob)/1024:.0f} KB（{len(raw_map)} 单原始事件，点开抽屉才按需加载）")
     print(f"[site] 订单 {len(orders)} 单 · 口令 {len(password)} 位 · PBKDF2 {ITERATIONS} 次")
     print(f"[site] live/        {len(copied)} 个文件（agent.js + 计算链源码）")
     print(f"[site] install.html 书签安装页；实时入口 /?live=1")

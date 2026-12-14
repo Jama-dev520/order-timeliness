@@ -115,6 +115,7 @@ jobs:
         run: |
           test -s site/index.html || { echo "index.html 缺失"; exit 1; }
           test -s site/data.bin    || { echo "data.bin 缺失"; exit 1; }
+          test -s site/events.bin  || { echo "events.bin 缺失"; exit 1; }
           # 本地实时模式：代理脚本与计算链源码要一起发布
           for f in site/live/agent.js site/live/live.js site/live/pipeline.py \
                    site/live/scraper.py site/install.html; do

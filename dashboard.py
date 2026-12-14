@@ -204,6 +204,18 @@ TEMPLATE = r"""<!DOCTYPE html>
     color:var(--text);cursor:pointer;user-select:none;white-space:nowrap}
   .toolbar .chk input{width:auto;margin:0;cursor:pointer}
   .toolbar .count{color:var(--muted);font-size:12.5px;margin-left:auto}
+  .pager{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:12px;
+    font-size:12.5px;color:var(--muted)}
+  .pager .pinfo{margin-right:auto}
+  .pager button{padding:5px 11px;border:1px solid var(--border);border-radius:6px;background:#fff;
+    color:var(--text);font-size:12.5px;cursor:pointer;font-family:inherit;line-height:1.5}
+  .pager button:hover:not(:disabled){border-color:var(--accent);color:var(--accent)}
+  .pager button:disabled{opacity:.4;cursor:default}
+  .pager select,.pager input[type=number]{padding:5px 8px;border:1px solid var(--border);
+    border-radius:6px;font-size:12.5px;color:var(--text);background:#fff;outline:none;font-family:inherit}
+  .pager input[type=number]{width:56px;text-align:center;padding:5px 4px}
+  .pager select:focus,.pager input[type=number]:focus{border-color:var(--accent)}
+  .pager .psep{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
   table{width:100%;border-collapse:collapse;font-size:13px}
   thead th{position:sticky;top:0;background:#fafbfc;text-align:left;color:var(--muted);
     font-weight:500;font-size:12px;padding:10px 12px;border-bottom:1px solid var(--border);
@@ -480,6 +492,21 @@ TEMPLATE = r"""<!DOCTYPE html>
         <thead><tr id="thead"></tr></thead>
         <tbody id="tbody"></tbody>
       </table>
+    </div>
+    <div class="pager" id="pager">
+      <span class="pinfo" id="pageInfo"></span>
+      <select id="pageSize" title="每页显示多少行，只渲染当前页，越大越吃内存">
+        <option value="50" selected>50 条/页</option>
+        <option value="100">100 条/页</option>
+        <option value="200">200 条/页</option>
+        <option value="500">500 条/页</option>
+      </select>
+      <button id="pgFirst" title="第一页">«</button>
+      <button id="pgPrev">上一页</button>
+      <span class="psep">第 <input id="pgNo" type="number" min="1" value="1"/>
+        / <span id="pgTotal">1</span> 页</span>
+      <button id="pgNext">下一页</button>
+      <button id="pgLast" title="最后一页">»</button>
     </div>
     <div class="note">
       口径说明：<b id="noteLabel">OCRETURNLBDE002</b> = The sender has placed an order and the shipping label
@@ -1430,7 +1457,24 @@ document.querySelectorAll('#thead th').forEach(th=>{
   });
 });
 
-function renderTable(){
+/* ---------- 明细分页 ----------
+   订单量上万后，一次性把上万行 innerHTML 塞进 DOM（每行约 18 个单元格）会把
+   首屏拖到几秒，筛选/排序每次还要重建整张表。这里改成：筛选与排序仍作用在全量
+   数据上，但 DOM 只渲染当前页，翻页只重画当前页。 */
+let PAGE_SIZE = 50, pageNo = 1, _tableRows = [], _searchTimer = null;
+
+function gotoPage(n){
+  const pages = Math.max(1, Math.ceil(_tableRows.length / PAGE_SIZE));
+  n = Math.max(1, Math.min(pages, parseInt(n, 10) || 1));
+  if (n === pageNo) return;
+  pageNo = n;
+  renderTable(false);
+  /* 翻页后如果表头已经滚出视口，把明细卡拉回来，否则看不到表头会以为数据没变 */
+  const card = document.getElementById('detailCard');
+  if (card && card.getBoundingClientRect().top < 0) card.scrollIntoView({ block: 'start' });
+}
+
+function renderTable(resetPage){
   let rows = ORDERS.slice();
   if (query) {
     const q = query.toLowerCase();
@@ -1477,7 +1521,16 @@ function renderTable(){
   const cur = document.querySelector(`#thead th[data-key="${sortKey}"] .arrow`);
   if (cur) cur.textContent = sortAsc ? '▲' : '▼';
 
-  document.getElementById('tbody').innerHTML = rows.map(o=>{
+  _tableRows = rows;
+  if (resetPage !== false) pageNo = 1;
+  const _total = rows.length;
+  const _pagesN = Math.max(1, Math.ceil(_total / PAGE_SIZE));
+  if (pageNo > _pagesN) pageNo = _pagesN;
+  if (pageNo < 1) pageNo = 1;
+  const _start = (pageNo - 1) * PAGE_SIZE;
+  const pageRows = rows.slice(_start, _start + PAGE_SIZE);
+
+  document.getElementById('tbody').innerHTML = pageRows.map(o=>{
     const cells = COLS.map(c=>{
       const v = o[c.key];
       if (c.type === 'source') {
@@ -1582,8 +1635,22 @@ function renderTable(){
     return `<tr class="row" data-tn="${tn}" data-region="${o.region||''}">${cells}</tr>`;
   }).join('');
 
-  if (!rows.length) {
+  if (!pageRows.length) {
     document.getElementById('tbody').innerHTML = `<tr><td colspan="${COLS.length}"><div class="empty">没有匹配的订单</div></td></tr>`;
+  }
+  const _pg = document.getElementById('pager');
+  if (_pg) {
+    _pg.style.display = _total ? 'flex' : 'none';
+    const info = document.getElementById('pageInfo');
+    if (info) info.textContent = _total
+      ? `共 ${_total} 单 · 第 ${pageNo} / ${_pagesN} 页（每页 ${PAGE_SIZE} 条）` : '';
+    const no = document.getElementById('pgNo');
+    if (no) no.value = pageNo;
+    const tot = document.getElementById('pgTotal');
+    if (tot) tot.textContent = String(_pagesN);
+    const dis = (id, v) => { const el = document.getElementById(id); if (el) el.disabled = v; };
+    dis('pgFirst', pageNo <= 1); dis('pgPrev', pageNo <= 1);
+    dis('pgNext', pageNo >= _pagesN); dis('pgLast', pageNo >= _pagesN);
   }
   document.getElementById('count').textContent =
     `显示 ${rows.length} / ${ORDERS.length} 单（明细自 ${mmdd(DETAIL_START)} 起`
@@ -1642,7 +1709,12 @@ function rebuildFilters(){
   if (vEl) vEl.value = '';
 }
 
-document.getElementById('search').addEventListener('input', e=>{ query=e.target.value.trim(); renderTable(); });
+document.getElementById('search').addEventListener('input', e=>{
+  query = e.target.value.trim();
+  /* 输入防抖：上万单时每敲一个字都排序+过滤会明显卡手，停 180ms 再算 */
+  clearTimeout(_searchTimer);
+  _searchTimer = setTimeout(()=>renderTable(), 180);
+});
 vSel.addEventListener('change', e=>{ vendorFilter=e.target.value; renderTable(); });
 dSel.addEventListener('change', e=>{ dropFilter=e.target.value; renderTable(); });
 sSel.addEventListener('change', e=>{ statusFilter=e.target.value; renderTable(); });
@@ -1672,6 +1744,16 @@ document.getElementById('showDone').addEventListener('change', e=>{
   showDone = e.target.checked;
   renderTable();
 });
+/* 分页控件：翻页/改每页条数都不重新筛选排序，只重画当前页 */
+document.getElementById('pageSize').addEventListener('change', e=>{
+  PAGE_SIZE = parseInt(e.target.value, 10) || 50;
+  renderTable();
+});
+document.getElementById('pgFirst').addEventListener('click', ()=>gotoPage(1));
+document.getElementById('pgPrev').addEventListener('click', ()=>gotoPage(pageNo - 1));
+document.getElementById('pgNext').addEventListener('click', ()=>gotoPage(pageNo + 1));
+document.getElementById('pgLast').addEventListener('click', ()=>gotoPage(Math.ceil(_tableRows.length / PAGE_SIZE)));
+document.getElementById('pgNo').addEventListener('change', e=>gotoPage(e.target.value));
 
 /* ---------- 外壳初始化：脚注 / 区域 tab ----------
    这几行原本是顶层直接执行的，但加密部署版里 ALL / META 在解锁前是空的，
@@ -2792,7 +2874,23 @@ STATIC_TRACE_JS = r"""
       return;
     }
 
-    // ② 服务没起 / 接口不通：用构建时嵌进 HTML 的那份原始事件
+    // ② 服务没起 / 接口不通：用构建时嵌进 HTML（或按需加载）的那份原始事件
+    /* 加密部署版把原始事件拆到了 events.bin，点开抽屉时才拉：
+       首屏不用为几十 MB 的事件 JSON 买单。本地内嵌版没有这个钩子，直接跳过。 */
+    if (typeof window.__OCEnsureRaw === 'function') {
+      if (!window.__OC_RAW_READY) bodyEl.innerHTML = '<div class="loading">正在加载原始事件包…</div>';
+      try {
+        await window.__OCEnsureRaw();
+      } catch (e) {
+        bodyEl.innerHTML = '<div class="trace-note">原始事件包加载失败：' + esc(e && e.message || e) +
+          '（刷新页面重试；下面先退化为里程碑视图）</div>' +
+          anomalies(o, tn) + tlBlock(localTrace(o), '距订单创建');
+        return;
+      }
+      if (!RAW[tn] && !(o.lastMileWaybill && RAW[o.lastMileWaybill])) {
+        /* 拉到了事件包，但这单不在里面：继续往下走 ③ 的说明 */
+      }
+    }
     const rawKey = RAW[tn] ? tn
                  : (o.lastMileWaybill && RAW[o.lastMileWaybill] ? o.lastMileWaybill : '');
     if (rawKey && RAW[rawKey].length) {
