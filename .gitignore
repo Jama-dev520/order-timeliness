@@ -31,3 +31,6 @@ site/
 
 # 调试用独立 Chrome 配置目录（不要提交）
 .chrome-debug/
+
+# 项目本地虚拟环境（登录态 bat 会优先用它，避免 WorkBuddy 托管 python 被重置后缺 playwright）
+.venv/

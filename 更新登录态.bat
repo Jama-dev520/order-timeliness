@@ -110,7 +110,7 @@ exit /b 0
 :TRYPY
 if defined PY goto :eof
 if not exist "%~1" goto :eof
-"%~1" -c "import playwright,requests,openpyxl" >nul 2>&1
+"%~1" -c "import playwright,requests" >nul 2>&1
 if errorlevel 1 goto :eof
 set "PY=%~1"
 goto :eof
