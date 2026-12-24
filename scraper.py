@@ -1120,7 +1120,9 @@ def fetch_one_region(s, cfg, date_from, date_to, max_orders=0, workers=12,
     # 4 路并发实测 100 页零报错、吞吐约 2 秒/页，能压到 5 分钟以内。
     # 每页用独立 session：requests.Session 的连接池在高并发下容易互相拖慢。
     records = list(first)
-    page_limit = min(300, (total + 99) // 100)
+    # 2026-12-24：原来上限 300 页（30,000 条），12/08~12/24 窗口 total=37,465 单，
+    # 只取到前 30,000 条（剔除测试单后 29,908），后面的单被静默截掉。改为按 total 算全量页数。
+    page_limit = (total + 99) // 100
     if first and page_limit >= 2:
         def _grab(p):
             try:
