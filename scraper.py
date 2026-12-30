@@ -473,6 +473,28 @@ def test_flags(rows: list[tuple[str, str, str]], min_hits: int = 2) -> list[bool
 # 造数/压测会拿一个假名字灌几千单（2026-12-01 17:00-18:00 有 10,009 单收件人全叫 Joe）。
 TEST_BATCH_DUP_MIN = int(os.getenv("OC_TEST_DUP_NAME_MIN", "50"))
 
+# 测试账号（客户主账号 masterSellerId）清单：2026-12-30 用户从 spoke_us.t_order 自查确认的 43 个测试 seller_id
+# （42 个由 seller_name/单量反推，第 43 个 1225171063252452019 Laura Pomeroy 由 hub_us.t_order 测试收件人补充）。
+# 这些账号下的订单一律按测试单剔除，不再依赖收件人/地址启发式（它们的收件人名字像正常人，启发式拦不到）。
+# 可用环境变量 OC_TEST_SELLER_IDS 追加（逗号分隔）。
+TEST_SELLER_IDS = frozenset({
+    "1205862225252713123", "1205852430546240167", "1215901993013346988",
+    "1209942062925873829", "1209902544554295971", "1224953791242044078",
+    "1213664219321336492", "1242500333117113007", "1217126031102575279",
+    "1225980271698903729", "1210290130544231074", "1210290156037210787",
+    "1212004743811957420", "1212004767669158575", "1208177303289332390",
+    "1209953443452551842", "1227479186747163309", "1227486960893821617",
+    "1227489396974944945", "1227521844773388975", "1227526433065140911",
+    "1227535249819304627", "1227558531457090225", "1245373599053775534",
+    "1208724635407876770", "1208203691941692064", "1208208049118904992",
+    "1208208085533852321", "1208517098922312354", "1208517122544632482",
+    "1208690647096099490", "1208690668973589155", "1208724602792968867",
+    "1208203637050835616", "1209087858292294305", "1209087881516155554",
+    "1209617769675358881", "1209617806287438496", "1209815979257758375",
+    "1209816009515467430", "1208177348310991526", "1209953421491176096",
+    "1225171063252452019",
+} | {x.strip() for x in os.getenv("OC_TEST_SELLER_IDS", "").split(",") if x.strip()})
+
 
 def _name_key(name: str) -> str:
     return re.sub(r"[\s._\-&,]+", "", (name or "")).upper()
@@ -481,13 +503,14 @@ def _name_key(name: str) -> str:
 def drop_test_batches(records: list[dict]) -> tuple[list[dict], list[dict]]:
     """**前置**剔除测试单（在拉事件之前），返回 (保留, 剔除)。
 
-    三级判定：
+    四级判定：
+      0. 测试账号 —— seller 主账号 `masterSellerId` 在 `TEST_SELLER_IDS`（43 个已知测试号）里，直接剔除；
       1. 占位名/占位地址（`TEST` / `Dummy` / `OC TestTo` …）—— 复用 `looks_like_test`；
       2. 同名批量 —— 同一收件人姓名在本次窗口出现 >= `OC_TEST_DUP_NAME_MIN`（默认 50）次，
          判为造数批次，整批剔除；
       3. 同地址批量 —— 与 2 同理，按地址兜底（姓名换着灌时也能拦住）。
 
-    第 2/3 级只在**整批**上生效（命中就整名字/整地址剔除），不会零散误杀单张真单。
+    第 1/2/3 级里 2/3 只在**整批**上生效（命中就整名字/整地址剔除），不会零散误杀单张真单。
     """
     if not records:
         return records, []
@@ -511,7 +534,10 @@ def drop_test_batches(records: list[dict]) -> tuple[list[dict], list[dict]]:
         nk = key_of(r, "consigneeFullName")
         ak = addr_key(r.get("consigneeAddr1") or "")
         reason = ""
-        if looks_like_test(r.get("consigneeFullName") or "", r.get("consigneeAddr1") or ""):
+        sid = str(r.get("masterSellerId") or "").strip()
+        if sid and sid in TEST_SELLER_IDS:
+            reason = "测试账号"
+        elif looks_like_test(r.get("consigneeFullName") or "", r.get("consigneeAddr1") or ""):
             reason = "占位名/地址"
         elif nk and name_cnt.get(nk, 0) >= TEST_BATCH_DUP_MIN:
             reason = "同名批量"
@@ -534,6 +560,7 @@ def drop_test_batches(records: list[dict]) -> tuple[list[dict], list[dict]]:
         try:
             (DATA_DIR / "_test_dropped.json").write_text(
                 json.dumps([{"trackingNumber": d.get("trackingNumber"),
+                             "sellerId": d.get("masterSellerId"),
                              "consignee": d.get("consigneeFullName"),
                              "addr": d.get("consigneeAddr1"),
                              "created": d.get("orderCreatedTimeWithZone"),
