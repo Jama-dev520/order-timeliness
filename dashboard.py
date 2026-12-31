@@ -331,6 +331,17 @@ TEMPLATE = r"""<!DOCTYPE html>
   .sitetable tr.total td.qty{color:var(--text)}
   .siteloc{display:inline-flex;align-items:baseline;gap:6px}
   .siteloc .nm{color:var(--muted);font-size:11.5px}
+  /* ---- 一级页签：总览看板 / 投递分析 / 出库交接 / 订单明细（按需渲染） ---- */
+  .ptabs{display:flex;gap:4px;align-items:stretch;margin:0 0 18px;flex-wrap:wrap;
+    border-bottom:1px solid var(--border)}
+  .ptabs button{border:0;background:transparent;padding:9px 16px;font-size:13.5px;font-weight:500;
+    color:var(--muted);cursor:pointer;font-family:inherit;line-height:1.5;
+    border-bottom:2px solid transparent;margin-bottom:-1px;transition:color .15s,background .15s}
+  .ptabs button:hover{color:var(--text);background:#f7f9fc}
+  .ptabs button.on{color:var(--accent);border-bottom-color:var(--accent);font-weight:600}
+  .ptabs button .nc{font-size:11px;opacity:.65;margin-left:6px;font-variant-numeric:tabular-nums}
+  .tabpane{display:none}
+  .tabpane.on{display:block}
   __EXTRA_CSS__
 </style>
 </head>
@@ -363,6 +374,11 @@ TEMPLATE = r"""<!DOCTYPE html>
     <span class="scope" id="tzScope"></span>
   </div>
 
+  <!-- 一级页签：内容按需渲染，点开哪个才画哪个，首屏只画当前页签 -->
+  <nav class="ptabs" id="pageTabs"></nav>
+
+  <!-- ===== 页签 1：总览看板（KPI / 预警 / 每日单量 / 各段时效） ===== -->
+  <div class="tabpane on" id="pane-overview">
   <section class="kpis" id="kpis"></section>
   <!-- 异常预警：卡片数字即「命中单数」，点一下就把下面的明细表筛成这批单 -->
   <section class="alerts" id="alerts"></section>
@@ -384,7 +400,10 @@ TEMPLATE = r"""<!DOCTYPE html>
       </div>
     </div>
   </section>
+  </div><!-- /pane-overview -->
 
+  <!-- ===== 页签 2：投递分析（每日 drop off 量级 / 汇总 / 点位） ===== -->
+  <div class="tabpane" id="pane-dropoff">
   <section class="grid2">
     <div class="card">
       <h2>每日 drop off 量级</h2>
@@ -423,7 +442,10 @@ TEMPLATE = r"""<!DOCTYPE html>
     <div class="sitetable" id="siteTable"></div>
     <div class="binnote" id="siteNote"></div>
   </section>
+  </div><!-- /pane-dropoff -->
 
+  <!-- ===== 页签 3：出库交接（PUDO vs LMS / 出库→SPX 时长分布） ===== -->
+  <div class="tabpane" id="pane-outbound">
   <section class="grid2">
     <div class="card">
       <h2>PUDO vs LMS：RDC 出库 → SPX 提取</h2>
@@ -457,7 +479,10 @@ TEMPLATE = r"""<!DOCTYPE html>
       </details>
     </div>
   </section>
+  </div><!-- /pane-outbound -->
 
+  <!-- ===== 页签 4：订单明细（搜索 + 筛选 + 分页表，数据区） ===== -->
+  <div class="tabpane" id="pane-detail">
   <section class="card" id="detailCard">
     <h2>订单明细</h2>
     <div class="cap">
@@ -544,11 +569,12 @@ TEMPLATE = r"""<!DOCTYPE html>
       一张单通常先投递、过几天才妥投，所以<b>投递列有时间、妥投列仍然是空白是正常的</b>。
       要按天找单，用工具栏的 <b>按投递日 / 按妥投日</b> 日期筛选，或直接<b>点上方「每日 drop off 量级」的柱条</b>跳转。
       <div id="crossNote" style="margin-top:6px"></div>
-      <div id="lmsNote" style="margin-top:6px"></div>
-    </div>
-  </section>
+     <div id="lmsNote" style="margin-top:6px"></div>
+   </div>
+ </section>
+ </div><!-- /pane-detail -->
 
-  <footer id="foot"></footer>
+ <footer id="foot"></footer>
 </div>
 __EXTRA_HTML__
 
@@ -996,12 +1022,22 @@ function tzStamp(s){
    - 带 '/' 的是配置里的窗口边界（'2026/10/19 00:00:00'），不做时区换算；
    - 纯日期原样返回；
    - 其余都是订单时间戳，跟着 tzMode 走。 */
+const _dayMemo = new Map();
 const isoDay = s => {
   if (!s) return '';
   const str = String(s);
   if (str.indexOf('/') >= 0) return str.slice(0, 10).replace(/\//g, '-');
   if (str.length <= 10) return str.slice(0, 10);
-  return tzDay(str) || str.slice(0, 10);
+  /* 缓存：tzDay 走 Intl.DateTimeFormat，很贵；同一个时间戳在按天分桶/筛选时
+     会被反复换算（点位卡按 17 天各 filter 一遍就是 60 万次）。按 (时区, 时间戳) 记结果。 */
+  const key = tzMode + '\u0001' + str;
+  let v = _dayMemo.get(key);
+  if (v === undefined) {
+    v = tzDay(str) || str.slice(0, 10);
+    if (_dayMemo.size > 120000) _dayMemo.clear();
+    _dayMemo.set(key, v);
+  }
+  return v;
 };
 function dayRange(from, to){
   const out = [];
@@ -1102,9 +1138,7 @@ function drawDropDaily(){
       if (dv) dv.value = dateVal;
       dropFilter = ''; const dEl = document.getElementById('dropFilter'); if (dEl) dEl.value = '';
       statusFilter = ''; const sEl = document.getElementById('statusFilter'); if (sEl) sEl.value = '';
-      renderTable();
-      const tbl = document.querySelector('.tbl-scroll');
-      if (tbl) tbl.scrollIntoView({behavior:'smooth', block:'start'});
+      openDetail();   /* 切到「订单明细」页签（按需渲染）并滚到明细卡 */
     });
   });
 
@@ -1161,7 +1195,13 @@ function drawSites(){
   if (!box || !daySel) return;
 
   const src = (ORDERS_DROP || []).filter(o => o.dropTime);
-  const days = [...new Set(src.map(o => isoDay(o.dropTime)))].sort().reverse();
+  /* 一次遍历把「每天单量」和日期集合一起算出来（之前是每天再 filter 一遍全量） */
+  const dayCnt = new Map();
+  src.forEach(o => {
+    const d = isoDay(o.dropTime);
+    dayCnt.set(d, (dayCnt.get(d) || 0) + 1);
+  });
+  const days = [...dayCnt.keys()].sort().reverse();
 
   if (!days.length){
     daySel.innerHTML = '';
@@ -1176,7 +1216,7 @@ function drawSites(){
   const sig = days.join(',');
   if (daySel.dataset.sig !== sig){
     daySel.innerHTML = days.map(d => {
-      const n = src.filter(o => isoDay(o.dropTime) === d).length;
+      const n = dayCnt.get(d) || 0;
       return `<option value="${d}">${d}　${n} 单</option>`;
     }).join('');
     daySel.dataset.sig = sig;
@@ -1476,22 +1516,26 @@ function gotoPage(n){
 
 function renderTable(resetPage){
   let rows = ORDERS.slice();
+  /* 搜索：每个订单只拼一次「检索串」缓存在对象上（o.__q），之后每敲一个字
+     只是一次 indexOf；多个词用空格分开 = AND（如 "57102 LMS"、"CA 91748"）。
+     检索串比之前多覆盖了：状态 / RDC 归属 / 投递方 / 投递网点（ID、名称、
+     城市、邮编、别名）/ 区域，查「哪个网点、哪家投递方、哪个节点」都能直接搜。 */
   if (query) {
-    const q = query.toLowerCase();
-    /* 节点号也要能搜：57102 / 52002 这类是 SPX、PUDO 的作业节点，
-       之前只搜单号/收件人，输入节点号会得到「没有匹配的订单」，
-       而这恰恰是查「哪批包裹在这个节点交接」最常用的入口。 */
-    rows = rows.filter(o => (o.ocOrderNo||'').toLowerCase().includes(q)
-      || (o.referenceNumber||'').toLowerCase().includes(q)
-      || (o.lastMileWaybill||'').toLowerCase().includes(q)
-      || (o.consignee||'').toLowerCase().includes(q)
-      || (o.destState||'').toLowerCase().includes(q)
-      || (o.product||'').toLowerCase().includes(q)
-      || srcOf(o).toLowerCase().includes(q)
-      || (o.outNodeCode||'').toLowerCase().includes(q)
-      || (o.spxPickupCode||'').toLowerCase().includes(q)
-      || (o.dropLocationId||'').toLowerCase().includes(q)
-      || (o.latestCode||'').toLowerCase().includes(q));
+    const qs = query.toLowerCase().split(/\s+/).filter(Boolean);
+    rows = rows.filter(o => {
+      let b = o.__q;
+      if (b === undefined) {
+        b = [o.ocOrderNo, o.referenceNumber, o.lastMileWaybill, o.consignee,
+             o.destState, o.product, srcOf(o), o.status, o.region,
+             o.vendor, o.dropVendor, o.dropLocationId, o.dropLocationAlias,
+             o.dropLocationName, o.dropLocationCity, o.dropLocationZip,
+             o.outNodeCode, o.spxPickupCode, o.latestCode]
+            .map(v => v == null ? '' : String(v)).join('\u0001').toLowerCase();
+        o.__q = b;
+      }
+      for (let i = 0; i < qs.length; i++) if (b.indexOf(qs[i]) < 0) return false;
+      return true;
+    });
   }
   if (vendorFilter) rows = rows.filter(o => (o.vendor || '—') === vendorFilter);
   if (dropFilter) rows = rows.filter(o => (o.dropVendor || '未投递') === dropFilter);
@@ -1876,9 +1920,11 @@ function renderAlerts(){
       alertKey = (alertKey === k) ? '' : k;   /* 再点一次取消 */
       if (alertKey) clearTableFilters();       /* 避免旧筛选叠上去，数字对不上 */
       renderAlerts();
-      renderTable();
       if (alertKey) {
-        document.getElementById('detailCard').scrollIntoView({ behavior:'smooth', block:'start' });
+        openDetail();                            /* 切到「订单明细」页签并滚过去 */
+      } else {
+        _tabDirty.detail = true;                 /* 取消筛选：明细页签下次打开再重画 */
+        if (pageTab === 'detail') renderTab();
       }
     });
   });
@@ -2016,6 +2062,82 @@ function setChannel(key){
   setRegion(region);       /* 渠道变了要按新数据源把所有区块重算一遍 */
 }
 
+/* ---------- 一级页签（总览 / 投递 / 出库 / 明细）：按需渲染 ----------
+   数据域（区域 × 渠道 × 测试单开关）在 setRegion 里一次算好（纯数组过滤，毫秒级）；
+   每个页签的绘制（图表 SVG、点位表、明细表）只在页签被打开时才执行，
+   换数据域只把页签标「脏」，切过去时再补画，避免首屏一次摊开所有内容。 */
+var PAGE_TABS = [
+  { key:'overview', label:'总览看板' },
+  { key:'dropoff',  label:'投递分析' },
+  { key:'outbound', label:'出库交接' },
+  { key:'detail',   label:'订单明细' },
+];
+var pageTab = 'overview';
+var _tabDirty = { overview:true, dropoff:true, outbound:true, detail:true };
+
+function __initPageTabs(){
+  /* 支持 ?tab=detail 直接打开某个页签 */
+  const q = (new URLSearchParams(location.search).get('tab') || '').toLowerCase();
+  if (PAGE_TABS.some(t => t.key === q)) pageTab = q;
+  PAGE_TABS.forEach(t => {
+    const pane = document.getElementById('pane-' + t.key);
+    if (pane) pane.classList.toggle('on', t.key === pageTab);
+  });
+}
+
+function renderPageTabs(){
+  const box = document.getElementById('pageTabs');
+  if (!box) return;
+  box.innerHTML = PAGE_TABS.map(t => {
+    const n = t.key === 'detail'
+      ? `<span class="nc" title="当前数据域订单数">${(ORDERS_DETAIL || []).length}</span>` : '';
+    return `<button data-tab="${t.key}" class="${pageTab === t.key ? 'on' : ''}">${t.label}${n}</button>`;
+  }).join('');
+  box.querySelectorAll('button').forEach(b => {
+    b.addEventListener('click', () => switchTab(b.dataset.tab));
+  });
+}
+
+function _paintTab(key){
+  if (key === 'overview') {
+    withKpi(()=>{ drawKpis(); drawDaily(); drawDur(); });
+    renderAlerts();
+  } else if (key === 'dropoff') {
+    drawDropDaily();
+    drawSites();
+  } else if (key === 'outbound') {
+    withKpi(()=>{ drawVendor(); drawBins(); });
+  } else if (key === 'detail') {
+    drawLmsNote();
+    renderTable();
+  }
+  _tabDirty[key] = false;
+}
+
+/* 只画当前页签；脏了才画 */
+function renderTab(force){
+  if (force || _tabDirty[pageTab]) _paintTab(pageTab);
+}
+
+function switchTab(key){
+  if (!PAGE_TABS.some(t => t.key === key) || key === pageTab) return;
+  pageTab = key;
+  PAGE_TABS.forEach(t => {
+    const pane = document.getElementById('pane-' + t.key);
+    if (pane) pane.classList.toggle('on', t.key === key);
+  });
+  renderPageTabs();
+  renderTab();
+}
+
+/* 预警卡片 / 投递柱条跳到明细：先标脏再切页签（会按需画表），最后滚到明细卡 */
+function openDetail(){
+  _tabDirty.detail = true;
+  if (pageTab !== 'detail') switchTab('detail'); else renderTab();
+  const card = document.getElementById('detailCard');
+  if (card) card.scrollIntoView({ behavior:'smooth', block:'start' });
+}
+
 function setRegion(key){
   region = key;
   const base0 = key === 'ALL' ? ALL.slice() : ALL.filter(o=>o.region===key);
@@ -2037,15 +2159,14 @@ function setRegion(key){
   computeVendors(key);
   computeDrops(key);
   rebuildFilters();
-  withKpi(()=>{ drawHeader(); drawKpis(); drawDaily(); drawDur(); drawVendor(); drawBins(); });
-  renderAlerts();
-  drawDropDaily();
-  drawSites();
-  drawLmsNote();
-  renderTable();
+  withKpi(drawHeader);   /* 标题 / 口径码值常驻更新，很便宜 */
+  /* 换数据域：所有页签标脏，只重画当前选中的那个，其余等点开再算 */
+  for (const k in _tabDirty) _tabDirty[k] = true;
+  renderTab();
   document.querySelectorAll('#regionTabs button').forEach(b=>b.classList.toggle('on', b.dataset.key===key));
   renderChanTabs();   /* 渠道页签的选中态与单量在这里统一刷新 */
   renderTzTabs();     /* 时区页签的选中态同理 */
+  renderPageTabs();   /* 一级页签（订单明细带当前数据域单量） */
 }
 
 /* 入口包成函数：本地内嵌版在页面底部立刻执行；加密部署版等口令解密后再调 window.__start() */
@@ -2053,6 +2174,7 @@ window.__start = function(){
   __initDataTs();
   __initShell();
   __initChans();
+  __initPageTabs();
   setRegion(region);
 };
 if (window.__autoStart !== false) { window.__start(); }
